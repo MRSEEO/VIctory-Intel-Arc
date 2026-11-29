@@ -3180,15 +3180,28 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
     if resource[0] == BUFFER {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let texture = crate::resource::texture_at(address, resource)?;
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    let texture = crate::resource::texture_at(address, resource, *unordered)?;
+    mirror_placed(texture as usize, desc, *unordered)
+}
+
+/// The mirrored view of a placed texture the host made a resource for: an
+/// unordered view when the title asked for one, a shader view otherwise. The
+/// description is the title's own ten words, so the view keeps the dimension,
+/// format and mips the shader expects.
+fn mirror_placed(texture: usize, desc: &[u32; 16], unordered: bool) -> Option<View> {
+    let words: [u32; 10] = desc[..10].try_into().ok()?;
+    Some(if unordered {
+        View::Unordered(texture, 0, Some(words))
+    } else {
+        View::Shader(texture, Some(words))
+    })
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -3445,6 +3458,52 @@ mod tests {
         let View::Placed(_, resource, desc) = low.clone() else { unreachable!() };
         assert!(!same_placed_texture(&low, &View::Placed(true, resource, desc)));
         assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    /// A placed TEXTURE3D requested as a UAV mirrors into a
+    /// `View::Unordered` carrying the title's own ten description words, so
+    /// the existing unordered arm makes the 2D/3D UAV instead of the
+    /// "placed unordered texture view not mirrored" path.
+    #[test]
+    fn placed_texture3d_uav_mirrors_to_unordered_without_unmirrored_log() {
+        // D3D12_RESOURCE_DIMENSION_TEXTURE3D, 256x256x1, 8 mips, R32_UINT.
+        let mut resource = [0u32; 14];
+        resource[0] = 4;
+        resource[4] = 256;
+        resource[5] = 256;
+        resource[6] = 1;
+        resource[7] = 8;
+        resource[8] = 42;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[4], desc[5], desc[10], desc[11]) = (4, 0, 256, 1, 0x1000_0000, 0xb);
+        let view = View::Placed(true, resource, desc);
+
+        // The mirror is an unordered view of the placed texture, not a shader
+        // view and not a null-like one.
+        let mirrored = mirror_placed(0x1234, &desc, true).expect("mirror");
+        let View::Unordered(resource_id, first, Some(words)) = mirrored else {
+            panic!("placed TEXTURE3D UAV must mirror to View::Unordered");
+        };
+        assert_eq!((resource_id, first), (0x1234, 0));
+        let want: [u32; 10] = desc[..10].try_into().expect("ten words");
+        assert_eq!(words, want);
+
+        // A shader (non-UAV) placed texture still mirrors to a shader view.
+        assert!(matches!(
+            mirror_placed(0x1234, &desc, false),
+            Some(View::Shader(0x1234, Some(_)))
+        ));
+
+        // On a real device the mirrored 3D UAV is accepted (no removed reason).
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        null_for(&view, heap.cpu(0));
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// A null 3D UAV made on the real device leaves it alive.

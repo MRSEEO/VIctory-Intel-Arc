@@ -3334,6 +3334,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
         }
+        (View::Placed(true, _, _), ResourceType::Uav) => {
+            // A placed texture was rewritten above into a `View::Unordered`
+            // of the resource made for its memory (the arm above transitioned
+            // it); a placed buffer went through `buffer_copy`.
+        }
         _ => {}
     }
 }
