@@ -243,10 +243,18 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// Version of the translated-DXIL emission dialect. Bumped whenever the
+/// emitted translation changes shape — a different wave barrier, a new
+/// wave64 split, a changed `WaveSize` — so every downstream cache key
+/// (translated-DXIL blob, per-PSO `.pso` blob, monolithic pipeline library,
+/// and the `--prebuild` done-set) invalidates without a manual purge.
+pub const EMIT_ABI_VERSION: u32 = 1;
+
 /// Packs every translation-affecting discriminator into a stable 3-word key
 /// for disk shader caches, pipeline libraries, and per-PSO `.pso` caches:
 /// - `[0]`: `loop_limit` (`VICTORY_SHADER_LOOP_LIMIT`)
-/// - `[1]`: `group_sync` (bits 0..8) | `helper_own` (bit 8) | `STRIDE_ABI_VERSION` (bits 16..32)
+/// - `[1]`: `group_sync` (bits 0..8) | `helper_own` (bit 8) | `emit_abi`
+///   (bits 9..16) | `STRIDE_ABI_VERSION` (bits 16..32)
 /// - `[2]`: `shader_opt` (`VICTORY_SHADER_OPT`)
 pub fn pack_translation_discriminators(
     loop_limit: u32,
@@ -254,10 +262,14 @@ pub fn pack_translation_discriminators(
     helper_own: bool,
     stride_abi: u32,
     shader_opt: u32,
+    emit_abi: u32,
 ) -> [u32; 3] {
     [
         loop_limit,
-        u32::from(group_sync) | (u32::from(helper_own) << 8) | (stride_abi << 16),
+        u32::from(group_sync)
+            | (u32::from(helper_own) << 8)
+            | (emit_abi << 9)
+            | (stride_abi << 16),
         shader_opt,
     ]
 }
@@ -270,6 +282,7 @@ pub fn translation_discriminators() -> [u32; 3] {
         helper_own(),
         stride_abi_version(),
         shader_opt(),
+        EMIT_ABI_VERSION,
     )
 }
 
@@ -2292,9 +2305,48 @@ mod barycentric_tests {
         assert!(!super::parse_stride_cbv(Some("0")));
         assert!(!super::parse_stride_cbv(Some("off")));
         assert!(!super::parse_stride_cbv(Some("FALSE")));
-        let d_on = super::pack_translation_discriminators(1 << 20, 2, true, 2, 63);
-        let d_off = super::pack_translation_discriminators(1 << 20, 2, true, 1, 63);
+        let d_on =
+            super::pack_translation_discriminators(1 << 20, 2, true, 2, 63, super::EMIT_ABI_VERSION);
+        let d_off =
+            super::pack_translation_discriminators(1 << 20, 2, true, 1, 63, super::EMIT_ABI_VERSION);
         assert_ne!(d_on, d_off);
+    }
+
+    #[test]
+    fn emit_abi_discriminates_translation_cache_key() {
+        // `EMIT_ABI_VERSION` exists so a shader-emitter change invalidates every
+        // translated-DXIL / PSO cache. The wave64-split fix (a `group_sync() == 0`
+        // body now emitting `WaveActiveBallot(...) | 8`) is exactly such a change:
+        // the pre-fix build is `EMIT_ABI_VERSION - 1` and must not share a key.
+        let now = super::pack_translation_discriminators(
+            1 << 20,
+            2,
+            true,
+            2,
+            63,
+            super::EMIT_ABI_VERSION,
+        );
+        let bumped = super::pack_translation_discriminators(
+            1 << 20,
+            2,
+            true,
+            2,
+            63,
+            super::EMIT_ABI_VERSION + 1,
+        );
+        let pre_fix = super::pack_translation_discriminators(
+            1 << 20,
+            2,
+            true,
+            2,
+            63,
+            super::EMIT_ABI_VERSION - 1,
+        );
+        assert_ne!(now, bumped, "a changed EMIT_ABI_VERSION must change the key");
+        assert_ne!(
+            now, pre_fix,
+            "the pre-fix emit ABI must not share a cache key"
+        );
     }
 
     #[test]

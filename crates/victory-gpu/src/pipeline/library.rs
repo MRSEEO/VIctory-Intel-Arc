@@ -551,7 +551,8 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
 /// description holds, tagged with `heap_views()`, wave mode, barycentrics
 /// (`victory_shader::emit::host_settings()`) and all translation
 /// discriminators (`loop_limit`, `group_sync`, `helper_own`,
-/// `STRIDE_ABI_VERSION`, `shader_opt`) so stale PSOs never collide.
+/// `STRIDE_ABI_VERSION`, `EMIT_ABI_VERSION`, `shader_opt`) so stale PSOs
+/// never collide.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     name_for_discriminators(
         victory_shader::emit::host_settings(),
@@ -573,6 +574,7 @@ fn name_for(host_settings: [u32; 4], kind: &str, root: &[u8], code: &[&[u8]], st
             true,
             victory_shader::emit::STRIDE_ABI_VERSION,
             63,
+            victory_shader::emit::EMIT_ABI_VERSION,
         ),
         kind,
         root,
@@ -1093,10 +1095,10 @@ mod tests {
     fn library_name_changes_with_translation_discriminators() {
         let pack = victory_shader::emit::pack_translation_discriminators;
         let hs = [1_000_000, 32, 32, 8 << 1];
-        let base = name_for_discriminators(hs, pack(1 << 20, 1, true, 2, 63), "graphics", b"r", &[b"dx"], "s");
-        assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 1, false, 2, 63), "graphics", b"r", &[b"dx"], "s"));
-        assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 2, true, 2, 63), "graphics", b"r", &[b"dx"], "s"));
-        assert_ne!(base, name_for_discriminators(hs, pack(1024, 1, true, 2, 63), "graphics", b"r", &[b"dx"], "s"));
-        assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 1, true, 1, 63), "graphics", b"r", &[b"dx"], "s"));
+        let base = name_for_discriminators(hs, pack(1 << 20, 1, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION), "graphics", b"r", &[b"dx"], "s");
+        assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 1, false, 2, 63, victory_shader::emit::EMIT_ABI_VERSION), "graphics", b"r", &[b"dx"], "s"));
+        assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 2, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION), "graphics", b"r", &[b"dx"], "s"));
+        assert_ne!(base, name_for_discriminators(hs, pack(1024, 1, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION), "graphics", b"r", &[b"dx"], "s"));
+        assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 1, true, 1, 63, victory_shader::emit::EMIT_ABI_VERSION), "graphics", b"r", &[b"dx"], "s"));
     }
 }
