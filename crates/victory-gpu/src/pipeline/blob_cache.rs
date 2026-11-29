@@ -138,7 +138,8 @@ pub(crate) fn use_monolithic_library() -> bool {
 /// Computes the per-PSO disk cache key, explicitly folding all discriminators:
 /// `pipeline_name` (which encodes kind incl. `d32`, root signature, shader DXIL, graphics state),
 /// `host_settings` (`heap_views`, wave min/max/mode, barycentrics), and
-/// `discriminators` (`loop_limit`, `group_sync`, `helper_own`, `STRIDE_ABI_VERSION`, `shader_opt`).
+/// `discriminators` (`loop_limit`, `group_sync`, `helper_own`, `STRIDE_ABI_VERSION`,
+/// `EMIT_ABI_VERSION`, `shader_opt`).
 pub(crate) fn blob_key_for(
     pipeline_name: &str,
     host_settings: [u32; 4],
@@ -509,31 +510,31 @@ mod tests {
     fn blob_key_discriminates_all_phase1_to_phase3_settings() {
         let pack = victory_shader::emit::pack_translation_discriminators;
         let base_settings = [1_000_000, 32, 32, 8 << 1];
-        let base_disc = pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 2, 63);
+        let base_disc = pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION);
         let k_base = blob_key_for("graphics|abc", base_settings, base_disc);
         let k_heap = blob_key_for("graphics|abc", [1 << 21, 32, 32, 8 << 1], base_disc);
         let k_wave = blob_key_for("graphics|abc", [1_000_000, 32, 32, (8 << 1) | (1 << 9)], base_disc);
         let k_opt127 = blob_key_for(
             "graphics|abc",
             base_settings,
-            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 2, 127),
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 2, 127, victory_shader::emit::EMIT_ABI_VERSION),
         );
         let k_d32 = blob_key_for("graphics d32|abc", base_settings, base_disc);
         let k_no_helper = blob_key_for(
             "graphics|abc",
             base_settings,
-            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, false, 2, 63),
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, false, 2, 63, victory_shader::emit::EMIT_ABI_VERSION),
         );
         let k_sync2 = blob_key_for(
             "graphics|abc",
             base_settings,
-            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 2, true, 2, 63),
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 2, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION),
         );
-        let k_loop1024 = blob_key_for("graphics|abc", base_settings, pack(1024, 1, true, 2, 63));
+        let k_loop1024 = blob_key_for("graphics|abc", base_settings, pack(1024, 1, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION));
         let k_abi1 = blob_key_for(
             "graphics|abc",
             base_settings,
-            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 1, 63),
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 1, 63, victory_shader::emit::EMIT_ABI_VERSION),
         );
 
         assert_ne!(k_base, k_heap, "blob key must discriminate heap_views()");
@@ -544,6 +545,22 @@ mod tests {
         assert_ne!(k_base, k_sync2, "blob key must discriminate VICTORY_GROUP_SYNC");
         assert_ne!(k_base, k_loop1024, "blob key must discriminate VICTORY_SHADER_LOOP_LIMIT");
         assert_ne!(k_base, k_abi1, "blob key must discriminate STRIDE_ABI_VERSION");
+
+        // The emit ABI: a build made under a different `EMIT_ABI_VERSION`
+        // (the wave64-split barrier change) must not reuse an older blob.
+        let k_emit = blob_key_for(
+            "graphics|abc",
+            base_settings,
+            pack(
+                victory_shader::emit::DEFAULT_LOOP_LIMIT,
+                1,
+                true,
+                2,
+                63,
+                victory_shader::emit::EMIT_ABI_VERSION + 1,
+            ),
+        );
+        assert_ne!(k_base, k_emit, "blob key must discriminate EMIT_ABI_VERSION");
     }
 
     #[test]
@@ -551,7 +568,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let fp = "8086_56a2_gmd0_b9175";
-        let disc = victory_shader::emit::pack_translation_discriminators(1 << 20, 1, true, 2, 63);
+        let disc = victory_shader::emit::pack_translation_discriminators(1 << 20, 1, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION);
         let key = blob_key_for("compute|test", [1_000_000, 32, 32, 16], disc);
 
         let s1_payload = vec![0xA5u8; 4096];

@@ -62,7 +62,8 @@ fn build() -> &'static [u8; 32] {
                     bytes.extend_from_slice(&setting.to_le_bytes());
                 }
                 // All translation discriminators: `loop_limit`, `group_sync`,
-                // `helper_own`, `STRIDE_ABI_VERSION`, and `shader_opt`.
+                // `helper_own`, `STRIDE_ABI_VERSION`, `EMIT_ABI_VERSION`, and
+                // `shader_opt`.
                 for word in victory_shader::emit::translation_discriminators() {
                     bytes.extend_from_slice(&word.to_le_bytes());
                 }
@@ -445,19 +446,63 @@ mod tests {
         };
         let pack = victory_shader::emit::pack_translation_discriminators;
         let base_s = [1_000_000, 32, 32, 8 << 1];
-        let base_d = pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 2, 63);
+        let base_d =
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION);
         let k_base = key_for(base_d, base_s);
-        let k127 = key_for(pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 2, 127), base_s);
+        let k127 = key_for(
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 2, 127, victory_shader::emit::EMIT_ABI_VERSION),
+            base_s,
+        );
         let k_force32 = key_for(base_d, [1_000_000, 32, 32, (8 << 1) | (1 << 9)]);
-        let k_no_helper = key_for(pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, false, 2, 63), base_s);
-        let k_sync2 = key_for(pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 2, true, 2, 63), base_s);
-        let k_loop1024 = key_for(pack(1024, 1, true, 2, 63), base_s);
-        let k_abi1 = key_for(pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 1, 63), base_s);
+        let k_no_helper = key_for(
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, false, 2, 63, victory_shader::emit::EMIT_ABI_VERSION),
+            base_s,
+        );
+        let k_sync2 = key_for(
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 2, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION),
+            base_s,
+        );
+        let k_loop1024 = key_for(
+            pack(1024, 1, true, 2, 63, victory_shader::emit::EMIT_ABI_VERSION),
+            base_s,
+        );
+        let k_abi1 = key_for(
+            pack(victory_shader::emit::DEFAULT_LOOP_LIMIT, 1, true, 1, 63, victory_shader::emit::EMIT_ABI_VERSION),
+            base_s,
+        );
         assert_ne!(k_base, k127, "opt::WIDE (127) must produce a distinct shader cache key");
         assert_ne!(k_base, k_force32, "WaveSizeMode must produce a distinct shader cache key");
         assert_ne!(k_base, k_no_helper, "helper_own must produce a distinct shader cache key");
         assert_ne!(k_base, k_sync2, "VICTORY_GROUP_SYNC must produce a distinct shader cache key");
         assert_ne!(k_base, k_loop1024, "VICTORY_SHADER_LOOP_LIMIT must produce a distinct shader cache key");
         assert_ne!(k_base, k_abi1, "STRIDE_ABI_VERSION must produce a distinct shader cache key");
+
+        // The emit ABI: a build emitted under a different `EMIT_ABI_VERSION`
+        // (the wave64-split subgroup barrier change) must not reuse an older
+        // translated shader / blob.
+        let k_emit1 = key_for(
+            pack(
+                victory_shader::emit::DEFAULT_LOOP_LIMIT,
+                1,
+                true,
+                2,
+                63,
+                victory_shader::emit::EMIT_ABI_VERSION + 1,
+            ),
+            base_s,
+        );
+        let k_emit2 = key_for(
+            pack(
+                victory_shader::emit::DEFAULT_LOOP_LIMIT,
+                1,
+                true,
+                2,
+                63,
+                victory_shader::emit::EMIT_ABI_VERSION + 2,
+            ),
+            base_s,
+        );
+        assert_ne!(k_base, k_emit1, "EMIT_ABI_VERSION must produce a distinct shader cache key");
+        assert_ne!(k_emit1, k_emit2, "a changed EMIT_ABI_VERSION must produce a distinct shader cache key");
     }
 }
