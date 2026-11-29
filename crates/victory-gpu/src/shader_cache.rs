@@ -110,11 +110,49 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    if cleanup_off(container) {
+        let translate = |c: &[u8]| {
+            victory_shader::emit::without_cleanup(|| victory_shader::emit::translate(c))
+                .map_err(|e| e.to_string())
+        };
+        // Its own key: a cleaned-up translation cached before is not served.
+        static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        let key = KEY.get_or_init(|| *blake3::hash(&[&build()[..], b"no clean-up"].concat()).as_bytes());
+        return match CACHE.get() {
+            Some(cache) => cached(cache, key, container, translate),
+            None => translate(container),
+        };
+    }
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, build(), container, translate),
         None => translate(container),
     }
+}
+
+/// Programs translated without the clean-up passes (`VICTORY_SHADER_OPT=0`
+/// for them alone), by the 16 hex digits of the container's BLAKE3 the logs
+/// name them by: `VICTORY_SHADER_OPT_OFF=<hash>,...`; unset: the
+/// reflections' miss programs (`sr_tracing:CS_RayMiss`,
+/// `CS_RayMiss_Volumetrics`); empty: none.
+///
+/// Why: with the ray shaders on (`VICTORY_RT_SHADERS=1`), building
+/// `CS_RayMiss` cleaned up took Intel's compiler 3 s and then removed the
+/// Arc A750's device (`DXGI_ERROR_DRIVER_INTERNAL_ERROR`) at the title's
+/// start, every time; as the lowering made it, it builds and runs, and the
+/// sea and wet ground get their sky reflections instead of black.
+fn cleanup_off(container: &[u8]) -> bool {
+    const DEFAULT: [&str; 2] = ["06bb6e728c7c99bf", "47ab71a31354a7c6"];
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_SHADER_OPT_OFF") {
+        Err(_) => DEFAULT.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned).collect(),
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let hash = blake3::hash(container).to_hex();
+    list.iter().any(|h| hash.starts_with(h.as_str()))
 }
 
 /// The cache entry's converter: the build and the container in, the
