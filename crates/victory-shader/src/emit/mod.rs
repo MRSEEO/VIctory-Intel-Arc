@@ -294,8 +294,26 @@ pub fn shader_opt() -> u32 {
     if let Some(passes) = TEST_SHADER_OPT.get() {
         return passes;
     }
+    if NO_CLEANUP.get() {
+        return 0;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+thread_local! {
+    /// A translation on this thread without clean-up passes ([`without_cleanup`]).
+    static NO_CLEANUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with [`shader_opt`] answering 0 on this thread:
+/// the program as the lowering made it, for the programs Intel's compiler
+/// fails on once cleaned up (`victory-gpu`'s `VICTORY_SHADER_OPT_OFF`).
+pub fn without_cleanup<T>(f: impl FnOnce() -> T) -> T {
+    let before = NO_CLEANUP.replace(true);
+    let out = f();
+    NO_CLEANUP.set(before);
+    out
 }
 
 #[cfg(test)]
