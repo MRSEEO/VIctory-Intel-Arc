@@ -886,10 +886,13 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 }
 
 /// The mode of a group barrier the translation adds (host waves meeting):
-/// a wait for the group with a shared-memory fence; the fence alone with
-/// `VICTORY_GROUP_SYNC=0` ([`super::group_sync`]).
+/// a wait for the group with a shared-memory fence.
+///
+/// Always a wait, never a fence alone: a console wave64 program the host runs
+/// as two host waves of 32 exchanges cross-half LDS through these barriers, so
+/// a fence-only meeting hands the halves each other's stale data.
 fn meeting_mode() -> u32 {
-    if super::group_sync() == 0 { 8 } else { 1 | 8 }
+    1 | 8
 }
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
@@ -13065,6 +13068,121 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// A console wave64 program the host runs as two host waves of 32 (Intel Arc
+    /// `WaveLaneCountMax` 32): every translator-added meeting barrier — the group
+    /// wait with a shared-memory fence that orders the halves' cross-half LDS
+    /// exchange — carries the full wait, never a fence alone, or the halves read
+    /// each other's stale LDS (the black dithered squares of
+    /// `CS_GenerateShadowMasks_*`). The lowered DXIL must validate.
+    #[test]
+    fn wave64_split_meeting_barriers_always_wait_and_dxil_validates() {
+        // The fail-closed core: the meeting mode cannot be configured off.
+        assert_eq!(super::meeting_mode(), 1 | 8);
+
+        // The divergent-loop idiom (cross-half `v_mbcnt` exchange + per-lane LDS
+        // accesses in a lane branch): `split_lds` orders the two host waves with a
+        // meeting barrier before each LDS access and around the branch.
+        let words = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xFA00_0000,
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0281, // v_mov_b32 v2, 1
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0xD765_0007, // v_mbcnt_lo_u32_b32 v7, -1, 0
+            0x0001_00C1, // v_mbcnt_hi_u32_b32 v7, -1, v7
+            0xD834_0000, // ds_write_b32 v1, v1
+            0x0000_0101,
+            0xBF8A_0000, // s_barrier
+            0x360A_0083, // v_and_b32 v5, 3, v0
+            0x2C0C_0086, // v_lshrrev_b32 v6, 6, v0
+            0x4A0A_0B06, // v_add_nc_u32 v5, v6, v5
+            0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+            0xBE80_047E, // s_mov_b64 s[0:1], exec
+            0xBE84_047E, // s_mov_b64 s[4:5], exec
+            0xBF82_0002, // s_branch +2 (skip latch to body)
+            0x87FE_0406, // s_and_b64 exec, s[6:7], s[4:5]
+            0xBF80_0000, // s_nop 0
+            0xBE86_047E, // s_mov_b64 s[6:7], exec
+            0x4A06_0681, // v_add_nc_u32 v3, 1, v3
+            0xD800_0000,
+            0x0000_0201, // ds_add_u32 v1, v2
+            0x7DA4_0B03, // v_cmpx_eq_u32 exec, v3, v5
+            0x8A84_7E04, // s_andn2_b64 s[4:5], s[4:5], exec
+            0xBF85_FFF7, // s_cbranch_scc1 latch
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0400_0001, // ds_read_b32 v4, v1
+            0xE070_0000,
+            0x8002_0400, // buffer_store_dword v4, off, s[8:11], 0
+            S_ENDPGM,
+        ];
+        let layout = vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 256,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                // 512 B of console LDS, 5 user SGPRs (s0..s4).
+                rsrc2: 1 << 15 | 5 << 1,
+                threads: [256, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        // A host of 32-lane waves: the console wave64 program splits into two
+        // host waves that exchange through the meeting barriers.
+        let was = super::TEST_HOST_WAVE.replace(Some(32));
+        let l = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap();
+        super::TEST_HOST_WAVE.set(was);
+        assert_eq!(l.wave_size, Some(32));
+        validate_dxil(&l.dxil);
     }
 
     fn validate_dxil(dxil: &[u8]) {
