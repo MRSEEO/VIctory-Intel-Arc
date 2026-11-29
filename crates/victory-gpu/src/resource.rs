@@ -2734,7 +2734,7 @@ pub(crate) extern "system" fn create_at_address(
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14], bool), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The bytes of title memory a texture with the resource description
@@ -2787,14 +2787,26 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
-pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+pub(crate) fn texture_at(address: u64, desc: &[u32; 14], unordered: bool) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
+    let key = (address, *desc, unordered);
+    if let Some(&r) = map.get(&key) {
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
+        return None;
+    }
+    // A UAV view of a placed texture needs the resource itself to allow
+    // unordered access: the flag goes on the copy of the description the
+    // resource is created from, not on the title's words (the key above
+    // already told the two placements apart).
+    if unordered {
+        d.flags |= 0x4; // D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    }
+    if d.dimension == TEXTURE_3D && !address.is_multiple_of(65536) {
+        tracing::warn!(address = format_args!("{address:#x}"), "placed 3D texture not 64 KiB aligned");
         return None;
     }
     let mut out = std::ptr::null();
@@ -2810,7 +2822,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
+    map.insert(key, out as usize);
     resource(out)
         .host
         .placed

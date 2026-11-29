@@ -1906,7 +1906,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             67, /* R9G9B9E5_SHAREDEXP */
             0,
         );
-        let placed = crate::resource::texture_at(address, &dst_words)
+        let placed = crate::resource::texture_at(address, &dst_words, false)
             .expect("texture_at for R9G9B9E5 alias");
         assert_eq!(
             crate::resource::alias_of(placed),
