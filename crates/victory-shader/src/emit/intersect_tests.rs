@@ -688,3 +688,11 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+#[test]
+fn bvh_disabled_lowers_to_constant_miss_without_memory_bindings() {
+    let (shader, _) = super::with_bvh_enabled(false, || build(true, WHOLE))
+        .expect("lowers to constant miss without BVH builder");
+    assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
+    assert!(!shader.root_uavs.contains(&super::SLOT_FAULTS));
+}

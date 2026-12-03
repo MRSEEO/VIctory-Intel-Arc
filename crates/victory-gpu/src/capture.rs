@@ -12,13 +12,30 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     FOLDER
-        .get_or_init(|| std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from))
+        .get_or_init(|| {
+            std::env::var_os("VICTORY_CAPTURE").map(|raw| {
+                let path = PathBuf::from(raw);
+                let _ = std::fs::create_dir_all(&path);
+                path
+            })
+        })
         .as_ref()
+}
+
+/// One-shot frame armed by pressing F9 when `VICTORY_CAPTURE` is set.
+static HOTKEY_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(vkey: i32) -> i16;
 }
 
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
+    if HOTKEY_FRAME.load(std::sync::atomic::Ordering::Relaxed) == n {
+        return true;
+    }
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let named = LIST
         .get_or_init(|| {
@@ -127,6 +144,17 @@ static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static F9_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if folder().is_some() {
+        // SAFETY: plain Win32 key-state query for VK_F9 (0x78).
+        let down = unsafe { GetAsyncKeyState(0x78) } < 0;
+        let was_down = F9_DOWN.swap(down, Relaxed);
+        if down && !was_down {
+            let target = frame + 2;
+            HOTKEY_FRAME.store(target, Relaxed);
+            tracing::info!(frame = target, "F9 pressed: capturing frame and all targets");
+        }
+    }
     let before = LAST.swap(drawn, Relaxed);
     if world_on()
         && drawn.saturating_sub(before) >= 500

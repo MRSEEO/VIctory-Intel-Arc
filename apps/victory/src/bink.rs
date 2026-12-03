@@ -10,8 +10,8 @@
 //! all calls pass straight through to `Bink2Scarlett.dll` unmodified.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use victory_loader::{ImportResolver, LoadedImage, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -46,7 +46,18 @@ struct RealExports {
 static REAL: OnceLock<RealExports> = OnceLock::new();
 static MAX_SKIPS: AtomicU32 = AtomicU32::new(0);
 static OPENED_PRE_WORLD: AtomicU32 = AtomicU32::new(0);
-static SKIPPING_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static REACHED_EOF: AtomicU32 = AtomicU32::new(0);
+struct IntroHandle {
+    address: usize,
+    video: u32,
+    reached_eof: bool,
+}
+
+static INTRO_HANDLES: Mutex<Vec<IntroHandle>> = Mutex::new(Vec::new());
+
+fn intro_handles() -> std::sync::MutexGuard<'static, Vec<IntroHandle>> {
+    INTRO_HANDLES.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 /// Parses `VICTORY_SKIP_INTRO`:
 /// - unset / `""` / `"0"` / `"off"` / `"false"` -> `0` (disabled)
@@ -207,8 +218,7 @@ unsafe extern "system" fn hook_bink_open_with_options(
         return bink;
     }
     let limit = MAX_SKIPS.load(Ordering::Relaxed);
-    let seq = OPENED_PRE_WORLD.fetch_add(1, Ordering::Relaxed);
-    if seq < limit {
+    if REACHED_EOF.load(Ordering::Relaxed) < limit {
         // SAFETY: `bink` is a freshly opened valid `BINK` handle.
         let (width, height, frames) = unsafe {
             (
@@ -218,14 +228,9 @@ unsafe extern "system" fn hook_bink_open_with_options(
             )
         };
         if frames > 1 {
-            SKIPPING_HANDLE.store(bink as usize, Ordering::Release);
-            tracing::info!(
-                video = seq + 1,
-                width,
-                height,
-                frames,
-                "VICTORY_SKIP_INTRO: skipping startup Bink intro via clean EOF"
-            );
+            let video = OPENED_PRE_WORLD.fetch_add(1, Ordering::Relaxed) + 1;
+            intro_handles().push(IntroHandle { address: bink as usize, video, reached_eof: false });
+            tracing::debug!(video, width, height, frames, "VICTORY_SKIP_INTRO: tracking startup Bink handle");
         }
     }
     bink
@@ -233,12 +238,10 @@ unsafe extern "system" fn hook_bink_open_with_options(
 
 unsafe extern "system" fn hook_bink_set_will_loop(bink: *mut c_void, onoff: i32) {
     if !bink.is_null() && onoff != 0 {
-        let addr = bink as usize;
-        if SKIPPING_HANDLE
-            .compare_exchange(addr, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            tracing::info!("VICTORY_SKIP_INTRO: Bink handle is looping; letting it play normally");
+        let mut handles = intro_handles();
+        if let Some(index) = handles.iter().position(|handle| handle.address == bink as usize) {
+            let video = handles.swap_remove(index).video;
+            tracing::info!(video, "VICTORY_SKIP_INTRO: Bink handle is looping; letting it play normally");
         }
     }
     if let Some(real) = REAL.get() {
@@ -248,7 +251,12 @@ unsafe extern "system" fn hook_bink_set_will_loop(bink: *mut c_void, onoff: i32)
 }
 
 unsafe extern "system" fn hook_bink_wait(bink: *mut c_void) -> i32 {
-    if !bink.is_null() && SKIPPING_HANDLE.load(Ordering::Acquire) == bink as usize {
+    if !bink.is_null()
+        && intro_handles().iter().any(|handle| {
+            handle.address == bink as usize
+                && (handle.reached_eof || REACHED_EOF.load(Ordering::Relaxed) < MAX_SKIPS.load(Ordering::Relaxed))
+        })
+    {
         return 0;
     }
     match REAL.get() {
@@ -259,9 +267,19 @@ unsafe extern "system" fn hook_bink_wait(bink: *mut c_void) -> i32 {
 }
 
 unsafe extern "system" fn hook_bink_next_frame(bink: *mut c_void) {
-    if !bink.is_null() && SKIPPING_HANDLE.load(Ordering::Acquire) == bink as usize {
+    if !bink.is_null()
+        && let Some(handle) = intro_handles().iter_mut().find(|handle| {
+            handle.address == bink as usize
+                && (handle.reached_eof || REACHED_EOF.load(Ordering::Relaxed) < MAX_SKIPS.load(Ordering::Relaxed))
+        })
+    {
         // SAFETY: `bink` is our tracked open `BINK` handle.
-        unsafe { mark_clean_eof(bink) };
+        let frames = unsafe { mark_clean_eof(bink) };
+        if !handle.reached_eof {
+            handle.reached_eof = true;
+            let skipped = REACHED_EOF.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(video = handle.video, frames, skipped, "VICTORY_SKIP_INTRO: wrote EOF on BinkNextFrame");
+        }
         return;
     }
     if let Some(real) = REAL.get() {
@@ -272,8 +290,13 @@ unsafe extern "system" fn hook_bink_next_frame(bink: *mut c_void) {
 
 unsafe extern "system" fn hook_bink_close(bink: *mut c_void) {
     if !bink.is_null() {
-        let addr = bink as usize;
-        let _ = SKIPPING_HANDLE.compare_exchange(addr, 0, Ordering::AcqRel, Ordering::Acquire);
+        let mut handles = intro_handles();
+        if let Some(index) = handles.iter().position(|handle| handle.address == bink as usize) {
+            let handle = handles.swap_remove(index);
+            if handle.reached_eof {
+                tracing::info!(video = handle.video, "VICTORY_SKIP_INTRO: Bink handle closed after EOF");
+            }
+        }
     }
     if let Some(real) = REAL.get() {
         // SAFETY: forwarding to the real `Bink2Scarlett.dll`.

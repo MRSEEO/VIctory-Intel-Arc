@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ShadersTarget,
     [Parameter(Mandatory = $true)][string]$LogBase,
     [int]$Shards = 4,
-    [int]$JobsPerShard = 2,
+    [int]$JobsPerShard = 3,
     [int]$EarlyOnly = 1,
     [int]$MaxAttempts = 10
 )

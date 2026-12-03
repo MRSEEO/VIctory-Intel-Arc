@@ -446,7 +446,9 @@ fn prebuild_tag() -> String {
     let mode = std::env::var("VICTORY_INTEL_CACHED_BLOB").unwrap_or_default();
     let wave = std::env::var("VICTORY_WAVE_SIZE_MODE").unwrap_or_default();
     let mut h = blake3::Hasher::new();
-    h.update(b"prebuild-v6-helper-wave-identity\0");
+    h.update(b"prebuild-v9-soft-f64\0");
+    h.update(victory_gpu::shader_cache::translator_fingerprint().as_bytes());
+    h.update(b"\0");
     for w in disc {
         h.update(&w.to_le_bytes());
     }

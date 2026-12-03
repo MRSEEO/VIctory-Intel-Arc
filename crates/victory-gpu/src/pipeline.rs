@@ -99,6 +99,27 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Shared shader container for `bytes` if already registered.
+#[cfg(windows)]
+fn find_shader(hash: &[u8; 32]) -> Option<Arc<Shader>> {
+    SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(hash).cloned())
+}
+
+/// Snapshot of all registered shaders and their full content hashes.
+#[cfg(windows)]
+fn all_shaders() -> Vec<([u8; 32], Arc<Shader>)> {
+    SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|map| map.iter().map(|(&h, s)| (h, Arc::clone(s))).collect())
+        .unwrap_or_default()
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -386,12 +407,43 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    let frame = crate::frame::current();
+    #[cfg(windows)]
+    if let Some(t) = p.host.trace_entry() {
+        t.note_bind(frame);
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn note_trace_exec(
+    this: This,
+    frame: u64,
+    bound_targets: impl FnOnce() -> Option<String>,
+) {
+    if !this.is_null()
+        && let Some(t) = pipeline(this).host.trace_entry()
+    {
+        t.note_exec(frame, bound_targets);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn note_trace_drop(
+    this: This,
+    bind_fail: bool,
+    reason: &str,
+    bound_targets: impl FnOnce() -> Option<String>,
+) {
+    if !this.is_null()
+        && let Some(t) = pipeline(this).host.trace_entry()
+    {
+        t.note_drop(bind_fail, reason, bound_targets);
     }
 }
 
@@ -440,21 +492,20 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 
 #[cfg(windows)]
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    static HASHES: OnceLock<Option<Vec<String>>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        // ponytail: built-in list of shaders whose host-driver compile never ends on AMD RDNA4
-        // (driver memory grows ~240 MB/s while it runs); set VICTORY_SKIP_PIPELINES to override.
-        let value = std::env::var("VICTORY_SKIP_PIPELINES")
-            .unwrap_or_else(|_| "39f0e9aeb156a61c".to_owned());
-        parse_skip_hashes(&value)
+        std::env::var_os("VICTORY_SKIP_PIPELINES")
+            .map(|value| parse_skip_hashes(&value.to_string_lossy()))
     });
-    if hashes.is_empty() {
-        return None;
-    }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    let shader = match hashes {
+        Some(hashes) => shaders.iter().find(|shader| hashes.contains(&shader.hash)),
+        // AMD RDNA4 can hang while compiling this shader.
+        None => shaders
+            .iter()
+            .find(|shader| shader.stage == "compute" && shader.hash == "39f0e9aeb156a61c")
+            .filter(|_| crate::host::host().is_some_and(|host| host.is_amd())),
+    };
+    shader.map(|shader| shader.hash.as_str())
 }
 
 #[cfg(windows)]
@@ -471,24 +522,36 @@ pub(crate) fn is_skipped(this: This) -> bool {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
+        Some((None, "no pipeline set".to_owned()))
     } else {
         let p = pipeline(this);
         skipped_shader(&p.shaders)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| library::crashed(&p.host.key).then(|| "crashed the driver in a pre-build".to_owned()))
-            .or_else(|| library::bad(&p.host.key).then(|| "listed in warm-bad.txt".to_owned()))
-            .or_else(|| make::missing(&p.host))
+            .map(|hash| (None, format!("skipped shader {hash}")))
+            .or_else(|| library::crashed(&p.host.key).then(|| {
+                (Some("driver_refused"), "crashed the driver in a pre-build".to_owned())
+            }))
+            .or_else(|| library::bad(&p.host.key).then(|| (None, "listed in warm-bad.txt".to_owned())))
+            .or_else(|| make::left_out_reason(&p.shaders).map(|reason| (None, reason.to_owned())))
+            .or_else(|| make::missing(&p.host).map(|(category, detail)| (Some(category), detail)))
     };
-    if let Some(why) = why {
-        note_why(why);
+    if let Some((category, why)) = why {
+        note_reason(category, why);
     }
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
-    crate::capture::op(0, || format!("DROPPED {why}"));
+    note_reason(None, why);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_reason(category: Option<&str>, why: String) {
+    crate::capture::op(0, || match category {
+        Some(category) => format!("DROPPED {category}: {why}"),
+        None => format!("DROPPED {why}"),
+    });
+    let why = category.map_or(why, str::to_owned);
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
@@ -515,15 +578,85 @@ fn code_of(code: &Bytecode) -> Option<*const [u8]> {
     (!code.code.is_null() && code.size != 0).then(|| std::ptr::slice_from_raw_parts(code.code, code.size))
 }
 
+#[cfg(windows)]
+pub(crate) struct Origin {
+    pub(crate) slot: &'static str,
+    pub(crate) detail: String,
+    pub(crate) state_note: String,
+    pub(crate) sample_fallback: bool,
+    pub(crate) console_topo: Option<i32>,
+}
+
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    hand_out_with_origin(
+        shaders,
+        #[cfg(windows)]
+        graphics,
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
+}
+
+fn hand_out_with_origin(
+    shaders: Vec<Arc<Shader>>,
+    #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(windows)] origin: Option<Origin>,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = {
+        let key = make::key(&shaders, graphics.as_deref());
+        let (box_origin, eager_trace) = if precompiled::trace_enabled() {
+            let o = origin.unwrap_or_else(|| {
+                let detail = shaders
+                    .iter()
+                    .map(|s| format!("{}:{}", s.stage, s.hash))
+                    .collect::<Vec<_>>()
+                    .join("+");
+                let state_note = graphics.as_deref().map_or_else(String::new, |g| {
+                    format!(
+                        "topo={} nrt={} dsv={}",
+                        g.topology.0, g.targets.NumRenderTargets, g.depth_format.0
+                    )
+                });
+                Origin {
+                    slot: if graphics.is_some() { "0x2b0" } else { "0x58" },
+                    detail,
+                    state_note,
+                    sample_fallback: false,
+                    console_topo: None,
+                }
+            });
+            let eager = matches!(o.slot, "0x1c8" | "0x218").then(|| {
+                precompiled::trace_register(
+                    o.slot,
+                    &key,
+                    &o.detail,
+                    &o.state_note,
+                    o.sample_fallback,
+                    o.console_topo,
+                )
+            }).flatten();
+            (Some(Box::new(o)), eager)
+        } else {
+            (None, None)
+        };
+        Arc::new(make::Pending::new_traced(
+            shaders.clone(),
+            graphics,
+            box_origin,
+            eager_trace,
+        ))
+    };
     // A skipped shader's pipeline is never drawn with: not prewarmed either,
     // even if an earlier run's early-pipelines.txt lists it.
     #[cfg(windows)]
@@ -742,6 +875,15 @@ pub(crate) mod host;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod precompiled;
+#[cfg(windows)]
+mod sampler_order;
+
+#[cfg(windows)]
+pub(crate) fn log_precompiled_telemetry() {
+    precompiled::log_telemetry();
+}
 
 /// Returns `true` while pipeline workers are actively compiling PSOs or within
 /// `cooldown_ms` after the most recent driver PSO compilation (world-entry warm burst).
@@ -754,6 +896,16 @@ pub(crate) fn warming_recently(cooldown_ms: u64) -> bool {
 #[cfg(windows)]
 pub(crate) fn blob_cache_stats() -> [u64; 6] {
     blob_cache::stats()
+}
+
+/// Monotonic pipeline counts `[loaded_from_library, newly_compiled, early_queued]`.
+#[cfg(windows)]
+pub(crate) fn library_counts() -> [u64; 3] {
+    [
+        library::LOADED.load(std::sync::atomic::Ordering::Relaxed),
+        library::MADE.load(std::sync::atomic::Ordering::Relaxed),
+        library::EARLY.load(std::sync::atomic::Ordering::Relaxed),
+    ]
 }
 
 /// Marks offline prebuild mode so Intel `Get Cached Blob` waits for Stage-2 ISA blobs.
@@ -787,6 +939,7 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+    precompiled::dump_trace(true);
 }
 
 /// [`save_pipeline_cache`], then the library opened again from the saved
@@ -938,6 +1091,96 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    pub(super) fn pipeline_graphics_for_test(p: This) -> Option<host::GraphicsState> {
+        pipeline(p).host.graphics.as_deref().cloned()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn pipeline_stages_for_test(p: This) -> Vec<&'static str> {
+        pipeline(p).shaders.iter().map(|s| s.stage).collect()
+    }
+
+    /// Minimal valid Xbox DXBC container embedding `code` for `stage` under
+    /// `DXIL` (`XDAT` + zlib `XBCH` + `FSSM`) so [`victory_shader::native_programs`]
+    /// extracts its 24-byte `program_id`.
+    #[cfg(windows)]
+    pub(super) fn test_dxbc_with_native_id(stage: victory_shader::HwStage, code: &[u8]) -> Vec<u8> {
+        use victory_shader::HwStage;
+        let slot_off = match stage {
+            HwStage::Ls => 0x08usize,
+            HwStage::Hs => 0x10,
+            HwStage::Es => 0x18,
+            HwStage::Gs => 0x20,
+            HwStage::Vs => 0x28,
+            HwStage::Ps => 0x30,
+            HwStage::Ms => 0x48,
+            HwStage::Cs => 0x60,
+        };
+        const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+        const RECORD_SIZE: u64 = 0x54;
+        const STAGE_DATA: usize = 0x14c + 8 * (4 + 10 * 10 * 4);
+        let mut payload = 6u64.to_le_bytes().to_vec();
+        payload.resize(0x68, 0);
+        for at in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[at..at + 8].copy_from_slice(&ABSENT.to_le_bytes());
+        }
+        let rec_off = payload.len() as u64;
+        payload[slot_off..slot_off + 8].copy_from_slice(&rec_off.to_le_bytes());
+        let code_at = rec_off + RECORD_SIZE + STAGE_DATA as u64;
+        payload.extend_from_slice(&code_at.to_le_bytes());
+        payload.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.resize(rec_off as usize + 0x50, 0);
+        payload.extend_from_slice(&(28u32 | (31u32 << 20)).to_le_bytes());
+        let mut stage_data = vec![0u8; STAGE_DATA];
+        for mrt in 0..8 {
+            let at = 0x14c + mrt * (4 + 10 * 10 * 4);
+            stage_data[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        payload.extend_from_slice(&stage_data);
+        payload.extend_from_slice(code);
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&0x101u32.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+
+        let mut zbuf = vec![0u8; zlib_rs::compress_bound(fssm.len())];
+        let (stream, rc) =
+            zlib_rs::compress_slice(&mut zbuf, &fssm, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        let mut xbch = b"XBCH".to_vec();
+        xbch.extend_from_slice(&3u32.to_le_bytes());
+        xbch.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+        xbch.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        xbch.extend_from_slice(stream);
+
+        let mut dxil = vec![0u8; 0x18];
+        dxil.extend_from_slice(b"XDAT");
+        dxil.extend_from_slice(&1u32.to_le_bytes());
+        dxil.extend_from_slice(&0x24u32.to_le_bytes());
+        let entry_off = (dxil.len() + 12) as u32;
+        dxil.extend_from_slice(&0x0du32.to_le_bytes());
+        dxil.extend_from_slice(&entry_off.to_le_bytes());
+        dxil.extend_from_slice(&(xbch.len() as u32).to_le_bytes());
+        dxil.extend_from_slice(&xbch);
+
+        let part_off = 0x24u32;
+        let total = part_off as usize + 8 + dxil.len();
+        let mut dxbc = b"DXBC".to_vec();
+        dxbc.extend_from_slice(&[0u8; 16]);
+        dxbc.extend_from_slice(&1u32.to_le_bytes());
+        dxbc.extend_from_slice(&(total as u32).to_le_bytes());
+        dxbc.extend_from_slice(&1u32.to_le_bytes());
+        dxbc.extend_from_slice(&part_off.to_le_bytes());
+        dxbc.extend_from_slice(b"DXIL");
+        dxbc.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+        dxbc.extend_from_slice(&dxil);
+        dxbc
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)

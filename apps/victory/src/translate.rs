@@ -176,6 +176,7 @@ pub fn run(
             victory_shader::emit::set_host_max_wave(max);
         }
         victory_shader::emit::set_host_barycentrics(h.supports_barycentrics());
+        victory_shader::emit::set_host_doubles(h.supports_f64());
     }
     // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
@@ -405,8 +406,12 @@ fn translate(
 }
 
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
-    for p in programs {
+    for mut p in programs {
         t.programs += 1;
+        if let Err(e) = emit::patch_native(&container.digest, &mut p) {
+            t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage));
+            continue;
+        }
         match victory_shader::spill::build(&p) {
             Ok(program) => {
                 t.translated += 1;

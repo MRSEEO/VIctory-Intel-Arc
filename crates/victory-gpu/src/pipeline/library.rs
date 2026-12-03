@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -61,6 +61,11 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 pub fn use_pipeline_cache(dir: PathBuf) {
     super::blob_cache::set_dir(dir.clone());
     let _ = DIR.set(dir);
+}
+
+/// The pipeline cache folder registered by [`use_pipeline_cache`].
+pub(crate) fn folder() -> Option<&'static PathBuf> {
+    DIR.get()
 }
 
 /// Host pipelines created, loaded from the library, and title pipelines
@@ -205,8 +210,8 @@ impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first.
     fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+        let path = dir.join(library_file());
+        let next = dir.join(next_file());
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
@@ -393,12 +398,37 @@ pub(crate) fn trim() {
     }
 }
 
+struct SaveGeneration {
+    changed: AtomicU64,
+    saved: AtomicU64,
+}
+
+impl SaveGeneration {
+    const fn new() -> Self {
+        Self { changed: AtomicU64::new(0), saved: AtomicU64::new(0) }
+    }
+
+    fn changed(&self) {
+        self.changed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dirty(&self) -> Option<u64> {
+        let changed = self.changed.load(Ordering::Relaxed);
+        (changed != self.saved.load(Ordering::Relaxed)).then_some(changed)
+    }
+
+    fn publish(&self, generation: u64, write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        write()?;
+        self.saved.store(generation, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 struct Library {
     library: ID3D12PipelineLibrary1,
     /// The blob the library was made from: it must outlive the library.
     _blob: Blob,
-    /// Pipelines stored since the last save.
-    added: AtomicU64,
+    generation: SaveGeneration,
     /// Stores share it and a save takes it alone: the size the library
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
@@ -430,13 +460,35 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
+const WARP_LIBRARY_FILE: &str = "host-pipelines-warp.bin";
 /// A saved library that could not replace [`LIBRARY_FILE`] while this run
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
+const WARP_NEXT_FILE: &str = "host-pipelines-warp.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
+
+fn library_file_for(warp: bool) -> &'static str {
+    if warp { WARP_LIBRARY_FILE } else { LIBRARY_FILE }
+}
+
+fn next_file_for(warp: bool) -> &'static str {
+    if warp { WARP_NEXT_FILE } else { NEXT_FILE }
+}
+
+fn is_warp_host() -> bool {
+    crate::host::host().is_some_and(|h| h.is_warp())
+}
+
+fn library_file() -> &'static str {
+    library_file_for(is_warp_host())
+}
+
+fn next_file() -> &'static str {
+    next_file_for(is_warp_host())
+}
 
 /// The library, opened on first use (`None` inside: not opened yet).
 static LIBRARY: Mutex<Option<Option<Arc<Library>>>> = Mutex::new(None);
@@ -472,7 +524,9 @@ fn open_from_disk() -> Option<Arc<Library>> {
 pub(crate) fn save_and_reopen() {
     save(true);
     let mut library = LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(&*library, Some(Some(_))) {
+    if let Some(Some(open)) = &*library
+        && open.generation.dirty().is_none()
+    {
         // The old one first: its file mapping goes with it (and `trim`'s
         // view of it until the new one is mapped).
         VIEW[0].store(0, Ordering::Relaxed);
@@ -504,7 +558,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                 return Some(Library {
                     library,
                     _blob: blob,
-                    added: AtomicU64::new(0),
+                    generation: SaveGeneration::new(),
                     saving: RwLock::new(()),
                 });
             }
@@ -542,7 +596,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     Some(Library {
         library,
         _blob: Blob::None,
-        added: AtomicU64::new(0),
+        generation: SaveGeneration::new(),
         saving: RwLock::new(()),
     })
 }
@@ -603,6 +657,44 @@ fn name_for_discriminators(
     h.finalize().to_hex()[..32].to_owned()
 }
 
+/// Error returned by [`pipeline_cached`] when non-blocking mode is active and
+/// `IGC_LOCK` is held by another thread on a cold compile miss.
+pub(crate) const E_IGC_BUSY: windows::core::HRESULT = windows::core::HRESULT(0x8000000Au32 as i32);
+
+thread_local! {
+    static NONBLOCKING_IGC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_nonblocking_igc<R>(f: impl FnOnce() -> R) -> R {
+    NONBLOCKING_IGC.with(|cell| {
+        let prev = cell.replace(true);
+        struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _reset = Reset(cell, prev);
+        f()
+    })
+}
+
+enum ColdGuard {
+    Blocking(#[allow(dead_code)] Option<super::make::IgcGuard>),
+    NonBlocking(#[allow(dead_code)] super::make::IgcTryGuard),
+}
+
+fn acquire_cold_igc() -> Result<ColdGuard, windows::core::Error> {
+    if NONBLOCKING_IGC.with(|c| c.get()) {
+        match super::make::try_igc_lock() {
+            super::make::IgcTryGuard::Busy => Err(windows::core::Error::from(E_IGC_BUSY)),
+            guard => Ok(ColdGuard::NonBlocking(guard)),
+        }
+    } else {
+        Ok(ColdGuard::Blocking(super::make::igc_lock()))
+    }
+}
+
 /// The pipeline named `name`:
 /// 1. Checks the per-PSO Intel `Get Cached Blob` disk cache first (`CachedPSO`);
 ///    if the driver rejects a stale blob, deletes it and falls back cleanly.
@@ -620,6 +712,7 @@ pub(crate) fn pipeline_cached(
         if let Some((blob_key, cached_bytes)) = super::blob_cache::load(name) {
             let created = {
                 let _one = same_name(name);
+                let _blob = super::make::blob_load_lock();
                 let _call = call("blob-load", name);
                 create(Some(&cached_bytes))
             };
@@ -655,12 +748,14 @@ pub(crate) fn pipeline_cached(
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
         let pso = {
+            let _igc = acquire_cold_igc()?;
             let _call = call("make", name);
-            create(None)?
+            let pso = create(None)?;
+            super::blob_cache::store(name, &pso);
+            pso
         };
         MADE.fetch_add(1, Ordering::Relaxed);
         super::make::note_pso_compiled();
-        super::blob_cache::store(name, &pso);
         return Ok(pso);
     };
     let loaded = {
@@ -683,14 +778,16 @@ pub(crate) fn pipeline_cached(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Serialize only cold IGC compiles so cached blob loads never starve behind them.
     let pso = {
+        let _igc = acquire_cold_igc()?;
         let _call = call("make", name);
-        create(None)?
+        let pso = create(None)?;
+        super::blob_cache::store(name, &pso);
+        pso
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     super::make::note_pso_compiled();
-    super::blob_cache::store(name, &pso);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
@@ -699,14 +796,83 @@ pub(crate) fn pipeline_cached(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    if stores_later() {
+        let made = Later(wide, pso.clone());
+        let stored = |Later(wide, pso)| store(&library, &wide, &pso);
+        store_or_defer(&library.saving, &LATER, made, stored);
+        return Ok(pso);
     }
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    store(&library, &wide, &pso);
     Ok(pso)
+}
+
+/// Stores `pso` as `wide`; the caller holds [`one_call`] and a read of
+/// `saving`, in that order.
+fn store(library: &Library, wide: &HSTRING, pso: &ID3D12PipelineState) {
+    let _call = call("store", &wide.to_string_lossy());
+    // SAFETY: a live pipeline; a name already stored (a description that
+    // differs, or one made twice at once) is refused, which leaves the
+    // library as it was.
+    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+        library.generation.changed();
+    }
+}
+
+/// Whether a pipeline made while a save holds the library is handed out at
+/// once and stored by the save ([`store_later`]) instead of waiting for it.
+/// Off by default; `VICTORY_LIBRARY_STORE_LATER=1` turns it on.
+fn stores_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_some_and(|v| v == "1"))
+}
+
+/// A pipeline made while a save held the library, with its name: stored by
+/// the next save ([`store_later`]).
+struct Later(HSTRING, ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded; it is only moved into and out
+// of `LATER`.
+unsafe impl Send for Later {}
+
+static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
+
+/// Stores `item` under a read of `saving`, or, while a save holds it alone,
+/// puts it in `later` without waiting.
+fn store_or_defer<T>(saving: &RwLock<()>, later: &Mutex<Vec<T>>, item: T, store: impl FnOnce(T)) {
+    let _stores = match saving.try_read() {
+        Ok(stores) => stores,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            later.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+            return;
+        }
+    };
+    store(item);
+}
+
+/// Takes everything in `later` and stores each under `locks` (nothing taken
+/// when there is nothing to store).
+fn drain<T, G>(later: &Mutex<Vec<T>>, locks: impl FnOnce() -> G, mut store: impl FnMut(T)) {
+    let items = std::mem::take(&mut *later.lock().unwrap_or_else(|e| e.into_inner()));
+    if items.is_empty() {
+        return;
+    }
+    let _locks = locks();
+    for item in items {
+        store(item);
+    }
+}
+
+/// Stores the pipelines a save kept waiting ([`stores_later`]), under
+/// [`one_call`] then a read of `saving`.
+fn store_later(library: &Library) {
+    let locks = || {
+        let all = one_call();
+        let stores = library.saving.read();
+        (all, stores.unwrap_or_else(|e| e.into_inner()))
+    };
+    let stored = |Later(wide, pso)| store(library, &wide, &pso);
+    drain(&LATER, locks, stored);
 }
 
 /// Writes the library (when monolithic mode is active) and the early list if pipelines
@@ -715,83 +881,98 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let Some(dir) = DIR.get() else { return };
-    let library = library();
-    if library.is_none() && !USED_CHANGED.load(Ordering::Relaxed) {
+    // Saves share temporary paths. Stores and note_used have separate locks.
+    let mut last = if now {
+        LAST.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match LAST.try_lock() {
+            Ok(last) => last,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        }
+    };
+    if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
         return;
     }
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
+    *last = Some(std::time::Instant::now());
+
+    let library = library();
+    if let Some(library) = &library {
+        store_later(library);
+    }
+    if library.as_ref().and_then(|l| l.generation.dirty()).is_none() && USED_GENERATION.dirty().is_none() {
+        return;
     }
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    let bytes = if let Some(library) = &library {
-        let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
-        }
-        if added == 0 {
-            0
-        } else {
-            // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
-        }
-    } else {
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        0
+
+    if let Some(library) = &library {
+        save_library(dir, library);
+        store_later(library);
+    }
+
+    let snapshot = {
+        // Keep keys from earlier runs, even if this run never asks for them.
+        let used = used();
+        USED_GENERATION.dirty().map(|generation| {
+            (generation, used.iter().flatten().cloned().collect::<Vec<_>>())
+        })
     };
-    // With what earlier runs listed: a run that asks for no title pipeline
-    // (`victory warm`) wrote an empty list over theirs, and the next world
-    // began with every pipeline still to be asked for.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
-        // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
-        if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
-            REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
-            REPLACED[0].fetch_add(1, Ordering::Relaxed);
-        }
-        crate::host::trail(|| {
-            format!(
-                "pipeline library: saved {bytes} bytes, {}",
-                if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
-            )
+    if let Some((generation, used)) = snapshot {
+        let written = USED_GENERATION.publish(generation, || {
+            write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes())
         });
+        match written {
+            Ok(()) => tracing::info!(early = used.len(), "host used pipeline list saved"),
+            Err(e) => tracing::warn!(error = %e, "host used pipeline list not saved"),
+        }
     }
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
-    match written {
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            "host pipeline library saved"
-        ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+}
+
+fn save_library(dir: &std::path::Path, library: &Library) {
+    let tmp = dir.join(library_file()).with_extension("tmp");
+    let (generation, bytes) = {
+        let _all = one_call();
+        // The library must remain the same size through serialization.
+        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+        let Some(generation) = library.generation.dirty() else { return };
+        // SAFETY: a plain query.
+        let size = unsafe { library.library.GetSerializedSize() };
+        let _call = call("serialise", "the whole library");
+        if let Err(e) = serialise(&library.library, &tmp, size) {
+            tracing::warn!(error = %e, "host pipeline library not serialised");
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        (generation, size)
+    };
+
+    if let Err(e) = library.generation.publish(generation, || replace_library(dir, &tmp)) {
+        tracing::warn!(error = %e, "host pipeline library not saved");
+        return;
     }
+    SAVED.store(bytes as u64, Ordering::Relaxed);
+    // In place unless the system refused and the new one waits beside it.
+    let in_place = !dir.join(next_file()).exists();
+    if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
+        REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
+        REPLACED[0].fetch_add(1, Ordering::Relaxed);
+    }
+    crate::host::trail(|| {
+        format!(
+            "pipeline library: saved {bytes} bytes, {}",
+            if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
+        )
+    });
+    tracing::info!(
+        bytes,
+        made = MADE.load(Ordering::Relaxed),
+        loaded = LOADED.load(Ordering::Relaxed),
+        started_early = EARLY.load(Ordering::Relaxed),
+        "host pipeline library saved"
+    );
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
@@ -820,7 +1001,7 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    std::fs::rename(tmp, dir.join(library_file())).or_else(|_| std::fs::rename(tmp, dir.join(next_file())))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -833,7 +1014,7 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+static USED_GENERATION: SaveGeneration = SaveGeneration::new();
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
@@ -906,13 +1087,47 @@ pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-        USED_CHANGED.store(true, Ordering::Relaxed);
+        USED_GENERATION.changed();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_successfully_published_generations_become_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = SaveGeneration::new();
+        let used = SaveGeneration::new();
+        assert_eq!(library.dirty(), None);
+        library.changed();
+        used.changed();
+
+        let tmp = dir.path().join("library.tmp");
+        assert!(library.publish(1, || replace_library(dir.path(), &tmp)).is_err());
+        assert_eq!(library.dirty(), Some(1));
+
+        let list = dir.path().join(EARLY_FILE);
+        used.publish(1, || write_atomically(&list, b"first")).unwrap();
+        assert_eq!(used.dirty(), None);
+        assert_eq!(library.dirty(), Some(1));
+
+        std::fs::write(&tmp, b"snapshot").unwrap();
+        library
+            .publish(1, || {
+                library.changed();
+                replace_library(dir.path(), &tmp)
+            })
+            .unwrap();
+        assert_eq!(library.dirty(), Some(2));
+
+        used.changed();
+        std::fs::create_dir(list.with_extension("tmp")).unwrap();
+        assert!(used.publish(2, || write_atomically(&list, b"second")).is_err());
+        assert_eq!(used.dirty(), Some(2));
+        assert_eq!(std::fs::read(list).unwrap(), b"first");
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
@@ -1098,5 +1313,48 @@ mod tests {
         assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 2, true, 2, 63), "graphics", b"r", &[b"dx"], "s"));
         assert_ne!(base, name_for_discriminators(hs, pack(1024, 1, true, 2, 63), "graphics", b"r", &[b"dx"], "s"));
         assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 1, true, 1, 63), "graphics", b"r", &[b"dx"], "s"));
+    }
+
+    #[test]
+    fn warp_adapter_uses_separate_library_filenames() {
+        assert_eq!(library_file_for(false), "host-pipelines.bin");
+        assert_eq!(next_file_for(false), "host-pipelines.next");
+        assert_eq!(library_file_for(true), "host-pipelines-warp.bin");
+        assert_eq!(next_file_for(true), "host-pipelines-warp.next");
+    }
+
+    #[test]
+    fn pipelines_made_during_a_save_are_stored_once() {
+        let saving = RwLock::new(());
+        let later: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        let mut stored: Vec<&str> = Vec::new();
+        store_or_defer(&saving, &later, "a", |n| stored.push(n));
+        {
+            let _alone = saving.write().unwrap();
+            store_or_defer(&saving, &later, "b", |n| stored.push(n));
+            store_or_defer(&saving, &later, "c", |n| stored.push(n));
+        }
+        assert_eq!(stored, ["a"]);
+        assert_eq!(later.lock().unwrap().len(), 2);
+        store_or_defer(&saving, &later, "d", |n| stored.push(n));
+        drain(&later, || saving.read().unwrap(), |n| stored.push(n));
+        {
+            let _alone = saving.write().unwrap();
+            store_or_defer(&saving, &later, "e", |n| stored.push(n));
+        }
+        drain(&later, || saving.read().unwrap(), |n| stored.push(n));
+        let locked = std::cell::Cell::new(false);
+        drain(&later, || locked.set(true), |n| stored.push(n));
+        assert!(!locked.get());
+        assert!(later.lock().unwrap().is_empty());
+        stored.sort_unstable();
+        assert_eq!(stored, ["a", "b", "c", "d", "e"]);
+        let _ = std::panic::catch_unwind(|| {
+            let _alone = saving.write().unwrap();
+            panic!("a save that failed");
+        });
+        let mut after: Vec<&str> = Vec::new();
+        store_or_defer(&saving, &later, "f", |n| after.push(n));
+        assert_eq!(after, ["f"]);
     }
 }

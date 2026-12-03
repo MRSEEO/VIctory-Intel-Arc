@@ -355,6 +355,48 @@ pub(crate) struct XeSSLib {
     ) -> XessResult,
 }
 
+#[cfg(test)]
+impl XeSSLib {
+    pub(super) const fn mock(destroy_context: unsafe extern "C" fn(XessContextHandle) -> XessResult) -> Self {
+        unsafe extern "C" fn create(_: *mut c_void, out: *mut XessContextHandle) -> XessResult {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            unsafe { *out = NEXT.fetch_add(1, Ordering::Relaxed) as XessContextHandle };
+            XESS_RESULT_SUCCESS
+        }
+        unsafe extern "C" fn properties(
+            _: XessContextHandle, _: *const Xess2d, out: *mut XessProperties,
+        ) -> XessResult {
+            unsafe { (*out).required_descriptor_count = 23 };
+            XESS_RESULT_SUCCESS
+        }
+        unsafe extern "C" fn init(_: XessContextHandle, _: *const XessD3d12InitParams) -> XessResult {
+            XESS_RESULT_SUCCESS
+        }
+        unsafe extern "C" fn execute(
+            _: XessContextHandle, _: *mut c_void, _: *const XessD3d12ExecuteParams,
+        ) -> XessResult {
+            XESS_RESULT_SUCCESS
+        }
+        Self {
+            _module: 0,
+            path: PathBuf::new(),
+            get_version: None,
+            get_xefx_version: None,
+            is_optimal_driver: None,
+            get_properties: Some(properties),
+            get_optimal_input_resolution: None,
+            set_velocity_scale: None,
+            set_jitter_scale: None,
+            destroy_context,
+            d3d12_create_context: create,
+            d3d12_build_pipelines: None,
+            d3d12_init: init,
+            d3d12_execute: execute,
+        }
+    }
+}
+
 // SAFETY: loaded DLL stays resident for process lifetime and exports are process-global.
 unsafe impl Send for XeSSLib {}
 unsafe impl Sync for XeSSLib {}

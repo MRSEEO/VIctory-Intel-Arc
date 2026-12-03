@@ -2,30 +2,15 @@
 setlocal EnableExtensions DisableDelayedExpansion
 
 :: ============================================================================
-:: VIctory / KLBF Lab - Intel Arc A580 8 GB (Win10 + Agility SDK + XeSS 2)
+:: VIctory / KLBF Lab - Intel Arc A580 8 GB
 :: ============================================================================
 ::   Usage:
-::     launch_arc_a580.cmd "C:\Path\To\Title\title.exe"
-::     launch_arc_a580.cmd --no-intro "C:\Path\To\Title\title.exe"
-::     launch_arc_a580.cmd --prebuild "C:\Path\To\Title\shaders.rpf"
-::     launch_arc_a580.cmd --prebuild-fast "C:\Path\To\Title\shaders.rpf"
-::     launch_arc_a580.cmd --prebuild-all "C:\Path\To\Title\shaders.rpf"
+::     launch_arc_a580.cmd
+::     launch_arc_a580.cmd --no-intro
+::     launch_arc_a580.cmd --prebuild-fast
+::     launch_arc_a580.cmd ".\title\title.exe"
 ::
-::   Or set VICTORY_GAME_EXE (full path to an Xbox Series X|S executable) or
-::   VICTORY_GAME_DIR (folder containing the executable and shader pack) before
-::   running this script.
-::
-::   Optional modes:
-::     --no-intro       Sets VICTORY_SKIP_INTRO=1 (skip pre-world Bink videos)
-::     --prebuild       Pre-compiles early-pipelines with Stage-2 wait + exact
-::                      cache discriminators; auto-skips IGC hangs via warm-bad.txt
-::     --prebuild-fast  Fast Stage-1 early-only pre-compile for rapid iteration;
-::                      Stage-2 upgrades run async in-game
-::     --prebuild-all   Full shader pack pre-compile with Stage-2 wait
-::
-:: Any variable below can also be overridden from the caller's shell before
-:: invoking this script (via `if not defined`), or edited directly here without
-:: rebuilding victory.exe.
+::   Set VICTORY_GAME_EXE or VICTORY_GAME_DIR, or pass the title as an argument.
 :: ============================================================================
 
 for %%I in ("%~dp0.") do set "ROOT=%%~fI"
@@ -37,7 +22,7 @@ set "PREBUILD_EARLY_ONLY=0"
 set "PREBUILD_STAGE2=wait"
 :parse_args
 if /i "%~1"=="--no-intro" (
-    set "VICTORY_SKIP_INTRO=1"
+    set "VICTORY_SKIP_INTRO=3"
     shift
     goto :parse_args
 )
@@ -65,6 +50,7 @@ if /i "%~1"=="--prebuild-all" (
 
 if not "%~1"=="" set "GAME_EXE=%~1"
 if not defined GAME_EXE if defined VICTORY_GAME_EXE set "GAME_EXE=%VICTORY_GAME_EXE%"
+if not defined GAME_EXE if defined VICTORY_GAME_DIR if exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" set "GAME_EXE=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
 if not defined GAME_EXE if defined VICTORY_GAME_DIR (
     for %%E in ("%VICTORY_GAME_DIR%\*.exe") do if not defined GAME_EXE set "GAME_EXE=%%~fE"
 )
@@ -87,76 +73,111 @@ if not defined VICTORY_DXC_DIR        set "VICTORY_DXC_DIR=%ROOT%"
 if not defined VICTORY_XESS_DIR       set "VICTORY_XESS_DIR=%ROOT%\xess"
 
 :: --- Phase 4: igdext64.dll (Get Cached Blob + Throttle Policy + Anti-TDR) ---
-:: Per-PSO atomic .pso cache instead of monolithic 1.35 GB host-pipelines.bin
 if not defined VICTORY_INTEL_CACHED_BLOB     set "VICTORY_INTEL_CACHED_BLOB=auto"
-:: Background Stage-2 upgrade without hitches (prebuild mode auto-uses wait)
 if not defined VICTORY_INTEL_BLOB_STAGE2     set "VICTORY_INTEL_BLOB_STAGE2=async"
-:: Disable D3D12 background shader recompiles on Intel Arc (prevents IGC contention / 30s stalls)
 if not defined VICTORY_D3D12_BACKGROUND      set "VICTORY_D3D12_BACKGROUND=0"
-:: MAX_PERFORMANCE (255) on Direct command queue
 if not defined VICTORY_INTEL_THROTTLE        set "VICTORY_INTEL_THROTTLE=0"
-:: Single command list submission during world-entry shader warm bursts
-if not defined VICTORY_WORLD_SINGLE_SUBMIT   set "VICTORY_WORLD_SINGLE_SUBMIT=auto"
-if not defined VICTORY_WORLD_WARM_COOLDOWN_MS set "VICTORY_WORLD_WARM_COOLDOWN_MS=5000"
-if not defined VICTORY_WORLD_ENTRY_FRAMES    set "VICTORY_WORLD_ENTRY_FRAMES=30"
+if not defined VICTORY_WORLD_SINGLE_SUBMIT    set "VICTORY_WORLD_SINGLE_SUBMIT=auto"
+if not defined VICTORY_WORLD_WARM_COOLDOWN_MS set "VICTORY_WORLD_WARM_COOLDOWN_MS=1500"
+if not defined VICTORY_WORLD_ENTRY_FRAMES     set "VICTORY_WORLD_ENTRY_FRAMES=5"
 
 :: --- Phase 4: Crash / TDR Exact-Point Diagnostics (DRED + Intel Breadcrumbs) ---
-:: Set both to 0 for pure FPS benchmarks once stability is confirmed;
-:: set VICTORY_INTEL_BREADCRUMBS=verbose for maximum event-marker granularity.
-if not defined VICTORY_D3D12_DRED            set "VICTORY_D3D12_DRED=1"
-if not defined VICTORY_DRED_MARKERS          set "VICTORY_DRED_MARKERS=1"
+if not defined VICTORY_D3D12_DRED            set "VICTORY_D3D12_DRED=0"
+if not defined VICTORY_DRED_MARKERS          set "VICTORY_DRED_MARKERS=0"
 if not defined VICTORY_INTEL_BREADCRUMBS     set "VICTORY_INTEL_BREADCRUMBS=0"
 
 :: --- Phase 4 (--features xess): Intel XeSS-SR (XMX) + XeLL + optional 1:1 FG ---
-:: XeSS-SR (XMX) replacing console FSR 4.1
 if not defined VICTORY_XESS                  set "VICTORY_XESS=1"
-:: Auto-patches VICTORY_FFX_SCALE=0.6667 (A/B test: balanced / performance)
-if not defined VICTORY_XESS_QUALITY          set "VICTORY_XESS_QUALITY=quality"
-:: Independent XeLL low-latency sleep & frame markers even with VICTORY_XESS_FG=0
+if not defined VICTORY_XESS_QUALITY          set "VICTORY_XESS_QUALITY=performance"
+if not defined VICTORY_XESS_SANITIZE         set "VICTORY_XESS_SANITIZE=1"
 if not defined VICTORY_XELL                  set "VICTORY_XELL=1"
-:: First validate XeSS-SR + XeLL; then A/B test 1 (strictly 1:1, no MFG x2)
 if not defined VICTORY_XESS_FG               set "VICTORY_XESS_FG=0"
-:: Optional overrides (uncomment if needed):
-:: set "VICTORY_XESS_MV_SCALE_SIGN=-1"
-:: set "VICTORY_XESS_FPS_CAP=60"
+if not defined VICTORY_GPU_PROF              set "VICTORY_GPU_PROF=auto"
 
-:: --- Phases 1-3: Intel Arc A580 8 GB Base Profile ---
+:: --- Phases 1-3 + PR 2: Intel Arc A580 8 GB Base Profile & Dynamic VRAM ---
 if not defined VICTORY_VIEW_LIMIT            set "VICTORY_VIEW_LIMIT=1000000"
+if not defined VICTORY_EMPTY_CONSTANTS       set "VICTORY_EMPTY_CONSTANTS=null"
 if not defined VICTORY_WAVE_SIZE_MODE        set "VICTORY_WAVE_SIZE_MODE=auto"
-:: Full s_barrier group sync (2 = default, matches _ref_cgbj; 1 strips group wait
-:: in loop compute shaders causing list-6 LDS race / 0x887A0006 TDR) + helper_own fix
+if not defined VICTORY_WAVE_WIDE             set "VICTORY_WAVE_WIDE=5dc3b25986622949,6f225b641c5b0708,369cbe906ea72764,2cc4c197ee29e291,1f1fbd86759b3da2"
+if not defined VICTORY_SKIP_TILED_SHADOWS    set "VICTORY_SKIP_TILED_SHADOWS=0"
+if not defined VICTORY_TEXTURE_BACK          set "VICTORY_TEXTURE_BACK=1"
 if not defined VICTORY_GROUP_SYNC            set "VICTORY_GROUP_SYNC=2"
 if not defined VICTORY_HELPER_OWN            set "VICTORY_HELPER_OWN=1"
 if not defined VICTORY_STRIDE_CBV            set "VICTORY_STRIDE_CBV=1"
-:: Keep VICTORY_SHADER_LOOP_LIMIT unset (default) until helper_own() pass is verified.
-:: 63 = default; A/B test 127 (wide vector loads)
 if not defined VICTORY_SHADER_OPT            set "VICTORY_SHADER_OPT=63"
 if not defined VICTORY_INDIRECT_COMPACT      set "VICTORY_INDIRECT_COMPACT=1"
-if not defined VICTORY_INDIRECT_BATCH        set "VICTORY_INDIRECT_BATCH=1"
+if not defined VICTORY_INDIRECT_BATCH        set "VICTORY_INDIRECT_BATCH=2"
 if not defined VICTORY_TEXTURE_DROP_MIPS     set "VICTORY_TEXTURE_DROP_MIPS=2"
 if not defined VICTORY_TEXTURE_MAX_DIM       set "VICTORY_TEXTURE_MAX_DIM=1024"
 if not defined VICTORY_DEPTH_DROP_STENCIL    set "VICTORY_DEPTH_DROP_STENCIL=auto"
 if not defined VICTORY_ULC_OPT               set "VICTORY_ULC_OPT=1"
-if not defined VICTORY_VRAM_CEILING_MB       set "VICTORY_VRAM_CEILING_MB=7168"
-if not defined VICTORY_LATE_WAIT             set "VICTORY_LATE_WAIT=0"
-if not defined VICTORY_WIDE_BACK             set "VICTORY_WIDE_BACK=1"
-if not defined VICTORY_RELAY_COPY_QUEUE      set "VICTORY_RELAY_COPY_QUEUE=0"
-if not defined VICTORY_PIPELINE_WAIT_MS      set "VICTORY_PIPELINE_WAIT_MS=10"
+if not defined VICTORY_RENDER_PASS           set "VICTORY_RENDER_PASS=0"
+:: --- VRAM 8 GB & Streaming (автобюджет от адаптера - резерв XeSS + DirectStorage) ---
+:: set "VICTORY_VRAM_CEILING_MB=5632"
+if not defined VICTORY_CARD_BUFFERS_MB        set "VICTORY_CARD_BUFFERS_MB=768"
+if not defined VICTORY_CARD_BUFFERS_MIN_KB    set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+if not defined VICTORY_CARD_WINDOWS_MB        set "VICTORY_CARD_WINDOWS_MB=256"
+if not defined VICTORY_CARD_REHASH_RUNS       set "VICTORY_CARD_REHASH_RUNS=1"
+if not defined VICTORY_LEVELS_ON_DEMAND       set "VICTORY_LEVELS_ON_DEMAND=1"
+if not defined VICTORY_LEVELS_MIN_KB          set "VICTORY_LEVELS_MIN_KB=256"
+if not defined VICTORY_TEXTURE_BUDGET_MB      set "VICTORY_TEXTURE_BUDGET_MB=3200"
+if not defined VICTORY_TEXTURE_STAGE_MS       set "VICTORY_TEXTURE_STAGE_MS=8"
+if not defined VICTORY_RESIDENCY_HIGH         set "VICTORY_RESIDENCY_HIGH=1"
+if not defined VICTORY_STAGING_BLOCK_MB       set "VICTORY_STAGING_BLOCK_MB=8"
+if not defined VICTORY_POOL_GATE              set "VICTORY_POOL_GATE=1"
+if not defined VICTORY_STAGING_KEPT           set "VICTORY_STAGING_KEPT=8"
+if not defined VICTORY_SHADOW_IDLE_POOL_MB    set "VICTORY_SHADOW_IDLE_POOL_MB=64"
+if not defined VICTORY_MAX_PRELUDES           set "VICTORY_MAX_PRELUDES=384"
+if not defined VICTORY_DSTORAGE_STAGING_MB    set "VICTORY_DSTORAGE_STAGING_MB=256"
+if not defined VICTORY_LATE_WAIT              set "VICTORY_LATE_WAIT=3"
+if not defined VICTORY_LATE_RECYCLE           set "VICTORY_LATE_RECYCLE=2"
+if not defined VICTORY_LATE_WAIT_LISTS        set "VICTORY_LATE_WAIT_LISTS=384"
+if not defined VICTORY_WATCH_VIEW_SKIP        set "VICTORY_WATCH_VIEW_SKIP=1"
+if not defined VICTORY_SKIP_INTRO             set "VICTORY_SKIP_INTRO=3"
+if not defined VICTORY_WIDE_BACK              set "VICTORY_WIDE_BACK=1"
+if not defined VICTORY_WIDE_REFRESH           set "VICTORY_WIDE_REFRESH=1"
+if not defined VICTORY_JOIN_COPIES            set "VICTORY_JOIN_COPIES=1"
+if not defined VICTORY_HEAP_FULL_EVERY        set "VICTORY_HEAP_FULL_EVERY=256"
+if not defined VICTORY_RELAY_COPY_QUEUE       set "VICTORY_RELAY_COPY_QUEUE=0"
+if not defined VICTORY_PIPELINE_WAIT_MS       set "VICTORY_PIPELINE_WAIT_MS=0"
+if not defined VICTORY_LIBRARY_STORE_LATER    set "VICTORY_LIBRARY_STORE_LATER=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=info"
-if not defined VICTORY_CPU_VISIBLE_VRAM_MB   set "VICTORY_CPU_VISIBLE_VRAM_MB=0"
-:: --- Indirect Lighting Stand-in (while RT/BVH is off) ---
-:: Auto-estimate from visible scene radiance (0.5 avoids overbrightening shadows;
-:: override with constant:0.35 for pitch-black indoor rooms, or 0/off when RT is on).
+if not defined VICTORY_CPU_VISIBLE_VRAM_MB    set "VICTORY_CPU_VISIBLE_VRAM_MB=0"
+if not defined KLBF_8GB_SAFE                  set "KLBF_8GB_SAFE=0"
+if not defined VICTORY_TEXTURE_MIP_DROP       set "VICTORY_TEXTURE_MIP_DROP=1"
+if not defined VICTORY_TEXTURE_FORCE_MIP_DROP set "VICTORY_TEXTURE_FORCE_MIP_DROP=1"
+if not defined VICTORY_TEXTURE_ADAPTIVE_MIP   set "VICTORY_TEXTURE_ADAPTIVE_MIP=1"
+if not defined VICTORY_FAST_COPY              set "VICTORY_FAST_COPY=1"
+:: KLBF_EMERGENCY_RECLAIM оставить ВЫКЛЮЧЕННЫМ (вызывает трэшинг/флики текстур)
+:: set "KLBF_EMERGENCY_RECLAIM=1"
+set "VICTORY_DSTORAGE_IO=handles"
+set "VICTORY_DSTORAGE_SORT=1"
+if not defined VICTORY_DSTORAGE_PRIORITY set "VICTORY_DSTORAGE_PRIORITY=-1"
+:: --- PR 3: CPU Hot-Path, Readback Cut & Reaper ---
+if not defined VICTORY_WC_NO_BACK            set "VICTORY_WC_NO_BACK=1"
+if not defined VICTORY_WC_STATS              set "VICTORY_WC_STATS=1"
+if not defined VICTORY_REAPER                set "VICTORY_REAPER=1"
+if not defined KLBF_LIST_LAZY                set "KLBF_LIST_LAZY=1"
+if not defined KLBF_REFRESH_COALESCE         set "KLBF_REFRESH_COALESCE=1"
+if not defined KLBF_SHRINK_KEPT              set "KLBF_SHRINK_KEPT=1"
+if not defined KLBF_PRIORITY                 set "KLBF_PRIORITY=1"
 if not defined VICTORY_AMBIENT               set "VICTORY_AMBIENT=0.5"
 if not defined VICTORY_AMBIENT_AIR           set "VICTORY_AMBIENT_AIR=1.0"
+if not defined VICTORY_AMBIENT_MOST          set "VICTORY_AMBIENT_MOST=0"
+
+:: --- PR 4a ---
+if not defined KLBF_TEX_FIFO set "KLBF_TEX_FIFO=0"
+
+:: --- PR 4b+5 ---
+if not defined KLBF_HEAP_SKIP                 set "KLBF_HEAP_SKIP=1"
+if not defined VICTORY_TABLE_MEMO             set "VICTORY_TABLE_MEMO=1"
+if not defined KLBF_TREE_FIX                  set "KLBF_TREE_FIX=1"
 
 :: --- Pre-flight Verification ---
 if not defined VICTORY_EXE (
     echo [ERROR] victory.exe not found in target\release or target\diag.
     echo Build it first with:
     echo   cargo build --release -p victory --features xess
-    echo Or with diagnostics:
-    echo   cargo build --profile diag -p victory --features "diagnostics,xess"
     if not defined VICTORY_NO_PAUSE pause
     exit /b 2
 )
@@ -196,15 +217,6 @@ if not defined RUN_STAMP set "RUN_STAMP=latest"
 
 if "%PREBUILD_MODE%"=="1" goto :do_prebuild
 
-if not defined GAME_EXE (
-    echo [ERROR] No Xbox Series X^|S executable specified.
-    echo Usage:
-    echo   launch_arc_a580.cmd "C:\Path\To\Title\title.exe"
-    echo Or set VICTORY_GAME_EXE or VICTORY_GAME_DIR before running.
-    if not defined VICTORY_NO_PAUSE pause
-    exit /b 2
-)
-
 if not exist "%GAME_EXE%" (
     echo [ERROR] Title executable not found: %GAME_EXE%
     echo Pass the path as argument 1 or set VICTORY_GAME_EXE / VICTORY_GAME_DIR.
@@ -222,6 +234,8 @@ echo [Arc A580] DXC:         %VICTORY_DXC_DIR%
 echo [Arc A580] XeSS 2 SDK:  %VICTORY_XESS_DIR% (XeSS=%VICTORY_XESS%:%VICTORY_XESS_QUALITY%, XeLL=%VICTORY_XELL%, FG=%VICTORY_XESS_FG%)
 echo [Arc A580] Intel Ext:   cached_blob=%VICTORY_INTEL_CACHED_BLOB%/%VICTORY_INTEL_BLOB_STAGE2%, bg_work=%VICTORY_D3D12_BACKGROUND%, throttle=%VICTORY_INTEL_THROTTLE%, single_submit=%VICTORY_WORLD_SINGLE_SUBMIT%
 echo [Arc A580] ShaderCfg:   wave=%VICTORY_WAVE_SIZE_MODE%, group_sync=%VICTORY_GROUP_SYNC%, helper_own=%VICTORY_HELPER_OWN%, stride_cbv=%VICTORY_STRIDE_CBV%, opt=%VICTORY_SHADER_OPT%, max_tex_dim=%VICTORY_TEXTURE_MAX_DIM%
+echo [Arc A580] Memory PR2:  pool_gate=%VICTORY_POOL_GATE%, staging_kept=%VICTORY_STAGING_KEPT%, shadow_idle=%VICTORY_SHADOW_IDLE_POOL_MB%M, preludes=%VICTORY_MAX_PRELUDES%, dstorage_stg=%VICTORY_DSTORAGE_STAGING_MB%M
+echo [Arc A580] CPU PR3:     wc_no_back=%VICTORY_WC_NO_BACK%, wc_stats=%VICTORY_WC_STATS%, reaper=%VICTORY_REAPER%, list_lazy=%KLBF_LIST_LAZY%, refresh_coalesce=%KLBF_REFRESH_COALESCE%, shrink_kept=%KLBF_SHRINK_KEPT%, priority=%KLBF_PRIORITY%
 echo [Arc A580] Lighting:    ambient=%VICTORY_AMBIENT% (air=%VICTORY_AMBIENT_AIR%), skip_intro=%VICTORY_SKIP_INTRO%
 echo [Arc A580] Crash Diag:  DRED=%VICTORY_D3D12_DRED% (markers=%VICTORY_DRED_MARKERS%), Breadcrumbs=%VICTORY_INTEL_BREADCRUMBS%
 echo [Arc A580] Log file:    %LOG_FILE%
@@ -244,33 +258,34 @@ exit /b %EXIT_CODE%
 if not defined GAME_EXE (
     if defined VICTORY_GAME_DIR (
         set "SHADERS_TARGET=%VICTORY_GAME_DIR%"
-    ) else (
-        echo [ERROR] Pass a shader pack or title directory/executable for --prebuild.
-        echo Example: launch_arc_a580.cmd --prebuild-fast "C:\Path\To\Title\shaders.rpf"
-        if not defined VICTORY_NO_PAUSE pause
-        exit /b 2
+        goto :prebuild_target_ok
     )
-) else (
-    if /i "%GAME_EXE:~-4%"==".rpf" (
-        set "SHADERS_TARGET=%GAME_EXE%"
-    ) else if exist "%GAME_EXE%\*" (
-        set "SHADERS_TARGET=%GAME_EXE%"
-    ) else (
-        for %%F in ("%GAME_EXE%") do set "GAME_DIR=%%~dpF"
-        set "SHADERS_TARGET=%GAME_DIR%shaders.rpf"
-        if not exist "%SHADERS_TARGET%" set "SHADERS_TARGET=%GAME_DIR%"
-    )
+    echo [ERROR] Pass a shader pack or title directory/executable for --prebuild.
+    echo Example: launch_arc_a580.cmd --prebuild-fast ".\title\shaders.rpf"
+    if not defined VICTORY_NO_PAUSE pause
+    exit /b 2
 )
-:: Default: 4 isolated shard processes (ideal for 32 GB RAM: ~3.5-4x faster, zero IGC lock contention)
+if /i "%GAME_EXE:~-4%"==".rpf" (
+    set "SHADERS_TARGET=%GAME_EXE%"
+    goto :prebuild_target_ok
+)
+if exist "%GAME_EXE%\*" (
+    set "SHADERS_TARGET=%GAME_EXE%"
+    goto :prebuild_target_ok
+)
+for %%F in ("%GAME_EXE%") do set "GAME_DIR=%%~dpF"
+set "SHADERS_TARGET=%GAME_DIR%shaders.rpf"
+if not exist "%SHADERS_TARGET%" set "SHADERS_TARGET=%GAME_DIR%"
+:prebuild_target_ok
 if not defined VICTORY_PREBUILD_SHARDS set "VICTORY_PREBUILD_SHARDS=4"
 if not defined VICTORY_PREBUILD_JOBS (
     if "%VICTORY_PREBUILD_SHARDS%"=="1" (
-        set "VICTORY_PREBUILD_JOBS=4"
+        set "VICTORY_PREBUILD_JOBS=6"
     ) else (
-        set "VICTORY_PREBUILD_JOBS=2"
+        set "VICTORY_PREBUILD_JOBS=3"
     )
 )
-if not defined VICTORY_PREBUILD_TIMEOUT_S set "VICTORY_PREBUILD_TIMEOUT_S=90"
+if not defined VICTORY_PREBUILD_TIMEOUT_S set "VICTORY_PREBUILD_TIMEOUT_S=240"
 set "VICTORY_INTEL_BLOB_STAGE2=%PREBUILD_STAGE2%"
 set "LOG_BASE=%VICTORY_LOG_DIR%\arc_a580_prebuild_%RUN_STAMP%"
 set "LOG_FILE=%LOG_BASE%.log"

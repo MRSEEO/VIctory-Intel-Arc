@@ -356,6 +356,26 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// methods can be written.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
+/// Precompiled pipeline creation entrypoints (`0x1c8` graphics/mesh, `0x218` compute).
+/// Enabled by default (`VICTORY_PRECOMPILED_PSO=1`); `VICTORY_PRECOMPILED_PSO=0`
+/// falls back to [`unknown_pipeline`] for A/B comparison.
+extern "system" fn precompiled_pipeline<const SLOT: usize>(
+    this: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    #[cfg(windows)]
+    if crate::pipeline::precompiled::slot_enabled(SLOT) {
+        return match SLOT {
+            0x1c8 => crate::pipeline::precompiled::create_graphics(this, desc, iid, out),
+            0x218 => crate::pipeline::precompiled::create_compute(this, desc, iid, out),
+            _ => unknown_pipeline::<SLOT>(this, desc, iid, out),
+        };
+    }
+    unknown_pipeline::<SLOT>(this, desc, iid, out)
+}
+
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -435,10 +455,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = precompiled_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = precompiled_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -583,5 +603,32 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[test]
+    fn precompiled_slots_reject_null_descriptor_cleanly() {
+        type CreatePso = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        let dev = device();
+        for off in [0x1c8, 0x218] {
+            let create_pso = slot::<CreatePso>(dev, off);
+            let mut out = 1usize as This;
+            assert_eq!(
+                create_pso(dev, std::ptr::null(), &IID, &mut out),
+                E_NOTIMPL
+            );
+            assert!(out.is_null());
+        }
+        let mut out = 1usize as This;
+        assert_eq!(
+            unknown_pipeline::<0x1c8>(dev, std::ptr::null(), &IID, &mut out),
+            E_NOTIMPL
+        );
+        assert!(out.is_null());
+        let mut out2 = 1usize as This;
+        assert_eq!(
+            unknown_pipeline::<0x218>(dev, std::ptr::null(), &IID, &mut out2),
+            E_NOTIMPL
+        );
+        assert!(out2.is_null());
     }
 }

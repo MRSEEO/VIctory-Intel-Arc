@@ -16,6 +16,7 @@
 //! runs only once and whose pipeline takes longer is lost.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -27,8 +28,15 @@ use super::host::{GraphicsState, HostPipeline};
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) origin: Option<Box<super::Origin>>,
+    pub(crate) trace: OnceLock<Option<Arc<super::precompiled::PsoTrace>>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// A thread is making it ([`Pending::make_with`]); others wait for `made`
+    /// or `failed` instead of making it too.
+    building: AtomicBool,
+    /// Set if its maker failed without populating `made`.
+    failed: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     pub(crate) key: String,
@@ -58,11 +66,24 @@ pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> 
 /// harvesting so it never stalls urgent pipeline loads/compiles.
 pub(crate) enum IgcTryGuard {
     NotNeeded,
-    Acquired(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>),
+    Acquired(#[allow(dead_code)] IgcHeld),
     Busy,
 }
 
+pub(crate) struct IgcHeld(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for IgcHeld {
+    fn drop(&mut self) {
+        HOLDS_IGC.with(|c| c.set(false));
+    }
+}
+
+thread_local! {
+    static HOLDS_IGC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 static IGC_LOCK: Mutex<()> = Mutex::new(());
+static BLOB_LOAD_LOCK: Mutex<()> = Mutex::new(());
 static SKIPPED_TILED_SHADOWS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_RT_NO_BVH: AtomicU64 = AtomicU64::new(0);
 
@@ -93,22 +114,82 @@ fn igc_lock_enabled() -> bool {
     })
 }
 
-/// Serializes in-process D3D12 PSO compilation on Intel GPUs so concurrent
+/// Guard holding `IGC_LOCK` with priority inheritance so a `BELOW_NORMAL`
+/// worker holding the single global IGC mutex is not CPU-starved for 4x longer
+/// while blocking urgent UI/menu pipelines.
+pub(crate) struct IgcGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    prev_priority: Option<i32>,
+}
+
+impl Drop for IgcGuard {
+    fn drop(&mut self) {
+        HOLDS_IGC.with(|c| c.set(false));
+        if let Some(prev) = self.prev_priority {
+            // SAFETY: restores the priority of our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prev));
+            }
+        }
+    }
+}
+
+/// Serializes in-process D3D12 cold PSO compilation on Intel GPUs so concurrent
 /// worker threads do not contend or crash inside `igc-default64.dll`.
-pub(crate) fn igc_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
-    igc_lock_enabled().then(|| IGC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+/// Re-entrant on the same thread (e.g. `try_pso_for_d32` -> `pipeline_cached`).
+pub(crate) fn igc_lock() -> Option<IgcGuard> {
+    if !igc_lock_enabled() || HOLDS_IGC.with(|c| c.get()) {
+        return None;
+    }
+    let guard = IGC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDS_IGC.with(|c| c.set(true));
+    let prev_priority = {
+        // SAFETY: queries and elevates only our own thread while holding `IGC_LOCK`.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let cur = GetCurrentThread();
+            let prev = GetThreadPriority(cur);
+            if (THREAD_PRIORITY_IDLE.0..THREAD_PRIORITY_NORMAL.0).contains(&prev)
+                && SetThreadPriority(cur, THREAD_PRIORITY_NORMAL).is_ok()
+            {
+                Some(prev)
+            } else {
+                None
+            }
+        }
+    };
+    Some(IgcGuard {
+        _guard: guard,
+        prev_priority,
+    })
+}
+
+/// Lightweight lock for fast `CachedPSO` blob loads (~0.3 ms each) so Intel UMD
+/// never runs concurrent loads while staying decoupled from slow cold IGC compiles.
+pub(crate) fn blob_load_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    if !igc_lock_enabled() {
+        return None;
+    }
+    Some(BLOB_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Non-blocking variant of [`igc_lock`] for low-priority Stage-2 blob
 /// harvesting (`VICTORY_INTEL_BLOB_STAGE2=async`): returns [`IgcTryGuard::Busy`]
 /// immediately whenever a pipeline worker holds the IGC lock.
 pub(crate) fn try_igc_lock() -> IgcTryGuard {
-    if !igc_lock_enabled() {
+    if !igc_lock_enabled() || HOLDS_IGC.with(|c| c.get()) {
         return IgcTryGuard::NotNeeded;
     }
     match IGC_LOCK.try_lock() {
-        Ok(guard) => IgcTryGuard::Acquired(guard),
-        Err(std::sync::TryLockError::Poisoned(e)) => IgcTryGuard::Acquired(e.into_inner()),
+        Ok(guard) => {
+            HOLDS_IGC.with(|c| c.set(true));
+            IgcTryGuard::Acquired(IgcHeld(guard))
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            HOLDS_IGC.with(|c| c.set(true));
+            IgcTryGuard::Acquired(IgcHeld(e.into_inner()))
+        }
         Err(std::sync::TryLockError::WouldBlock) => IgcTryGuard::Busy,
     }
 }
@@ -116,11 +197,9 @@ pub(crate) fn try_igc_lock() -> IgcTryGuard {
 fn skip_tiled_shadows_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let is_intel = crate::host::host().is_some_and(|h| h.is_intel());
-        let on = eval_bool_policy(env_flag_override("VICTORY_SKIP_TILED_SHADOWS"), is_intel);
+        let on = eval_bool_policy(env_flag_override("VICTORY_SKIP_TILED_SHADOWS"), false);
         if on {
             tracing::info!(
-                is_intel,
                 "heavy CS_ShadowRenderTiled (>24 KB compute) skipped (VICTORY_SKIP_TILED_SHADOWS=1)"
             );
         }
@@ -188,7 +267,12 @@ fn match_left_out(
             || named_compute(shaders, b"CS_Raytrace")
             || named_compute(shaders, b"CS_RayMiss")
             || named_compute(shaders, b"CS_RayPrePass")
-            || named_compute(shaders, b"image_bvh"))
+            || named_compute(shaders, b"CS_CollisionRaytraced")
+            || named_compute(shaders, b"CS_Primary_GatherVBuffer")
+            || named_compute(shaders, b"CS_GatherAlphaVBuffer")
+            || named_compute(shaders, b"CS_ScreenProbes_TraceRays")
+            || named_compute(shaders, b"CS_DeferredGather")
+            || named_compute(shaders, b"CS_PPR_Raytrace"))
     {
         return Some(("BVH/irradiance ray shader without BVH, left out", false));
     }
@@ -206,22 +290,63 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    #[cfg(test)]
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+        Self::new_traced(shaders, graphics, None, None)
+    }
+
+    pub(crate) fn new_traced(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        origin: Option<Box<super::Origin>>,
+        eager_trace: Option<Arc<super::precompiled::PsoTrace>>,
+    ) -> Pending {
+        let trace = OnceLock::new();
+        if eager_trace.is_some() {
+            let _ = trace.set(eager_trace);
+        }
         Pending {
             key: key(&shaders, graphics.as_deref()),
             shaders,
             graphics,
+            origin,
+            trace,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            building: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             used: AtomicBool::new(false),
             begun: OnceLock::new(),
         }
     }
 
+    pub(crate) fn trace_entry(&self) -> Option<&Arc<super::precompiled::PsoTrace>> {
+        if !super::precompiled::trace_enabled() {
+            return None;
+        }
+        self.trace
+            .get_or_init(|| {
+                self.origin.as_ref().and_then(|o| {
+                    super::precompiled::trace_register(
+                        o.slot,
+                        &self.key,
+                        &o.detail,
+                        &o.state_note,
+                        o.sample_fallback,
+                        o.console_topo,
+                    )
+                })
+            })
+            .as_ref()
+    }
+
     fn make(&self) {
         let _ = self.begun.set(Instant::now());
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             if crate::descriptor::host::device_removed().is_some() {
+                if let Some(t) = self.trace_entry() {
+                    t.note_build(super::precompiled::BUILD_DEVICE_REMOVED, None);
+                }
                 return None;
             }
             if super::library::bad(&self.key) {
@@ -230,6 +355,9 @@ impl Pending {
                     shaders = ?self.shaders,
                     "pipeline listed in warm-bad.txt skipped at runtime"
                 );
+                if let Some(t) = self.trace_entry() {
+                    t.note_build(super::precompiled::BUILD_WARM_BAD, None);
+                }
                 return None;
             }
             if let Some((reason, is_tiled)) = match_left_out(
@@ -250,58 +378,101 @@ impl Pending {
                         "pipeline skipped by Intel IGC / no-BVH guard"
                     );
                 }
+                if let Some(t) = self.trace_entry() {
+                    t.note_build(super::precompiled::BUILD_LEFT_OUT, None);
+                }
                 return None;
             }
-            // Translate shaders in parallel BEFORE taking the serialized IGC lock.
+            // Translate shaders in parallel; `pipeline_cached` acquires `igc_lock`
+            // only on cold compiles so cached blob loads never starve behind IGC.
             for s in &self.shaders {
                 let _ = s.translated();
             }
-            let _igc = igc_lock();
-            HostPipeline::new(&self.shaders, self.graphics.as_deref())
+            let mut outcome = super::host::BuildOutcome::default();
+            let built = HostPipeline::new_traced(&self.shaders, self.graphics.as_deref(), &mut outcome);
+            if let Some(t) = self.trace_entry() {
+                t.note_build(outcome.status, outcome.hr);
+            }
+            built
         });
+    }
+
+    /// Makes it with `build` unless made, or waits for the thread making it
+    /// until `made` is populated or `failed` is set. Catching panics ensures a
+    /// panic on one shader/pipeline never leaves waiting threads hung.
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        if self.made.get().is_none() {
+            if self.building.swap(true, Ordering::AcqRel) {
+                let (lock, done) = &DONE;
+                while self.made.get().is_none() && !self.failed.load(Ordering::Acquire) {
+                    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.made.get().is_some() || self.failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = done.wait_timeout(held, Duration::from_millis(50));
+                }
+                return;
+            }
+            let made = match catch_unwind(AssertUnwindSafe(build)) {
+                Ok(pipeline) => pipeline,
+                Err(_) => {
+                    tracing::warn!(key = %self.key, shaders = ?self.shaders, "host pipeline build panicked");
+                    if let Some(t) = self.trace_entry() {
+                        t.note_build(super::precompiled::BUILD_PANIC, None);
+                    }
+                    None
+                }
+            };
+            let _ = self.made.set(made);
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn missing(p: &Pending) -> Option<String> {
-    match p.made.get() {
-        Some(Some(_)) => None,
-        None => Some("being made".into()),
-        Some(None) => {
-            let failed: Vec<String> = p
-                .shaders
-                .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
-                .map(|s| format!("{} {}", s.stage, s.hash))
-                .collect();
-            Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
-            } else {
-                failed.join(" + ")
-            })
-        }
+pub(crate) fn missing(p: &Pending) -> Option<(&'static str, String)> {
+    let made = p.made.get();
+    if matches!(made, Some(Some(_))) {
+        return None;
+    }
+    let failed: Vec<_> = p.shaders.iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect();
+    if !failed.is_empty() {
+        Some(("translation_failed", failed.join(" + ")))
+    } else if matches!(made, Some(None)) || p.failed.load(Ordering::Acquire) {
+        Some(("driver_refused", format!("{:?}", p.shaders)))
+    } else {
+        Some(("pending", "being made".to_owned()))
     }
 }
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
-fn wait_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
+/// Waiting allowed per title frame, over all threads, and whether it was
+/// explicitly configured (`VICTORY_PIPELINE_WAIT_MS`).
+fn parse_wait_budget(raw: Option<&str>) -> (Duration, bool) {
+    match raw.and_then(|value| value.trim().parse::<u64>().ok()) {
+        Some(millis) => (Duration::from_millis(millis), true),
+        None => (Duration::from_millis(500), false),
+    }
+}
+
+fn wait_budget_config() -> (Duration, bool) {
+    static BUDGET: OnceLock<(Duration, bool)> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
+        let cfg = parse_wait_budget(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref());
+        tracing::info!(millis = cfg.0.as_millis() as u64, explicit = cfg.1, "host pipeline wait budget per frame");
+        cfg
     })
+}
+
+fn wait_budget() -> Duration {
+    wait_budget_config().0
 }
 
 /// Whether the host's driver has been at `p` for longer than most take
@@ -365,6 +536,9 @@ pub(crate) fn warming_recently(cooldown_ms: u64) -> bool {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.failed.load(Ordering::Relaxed) {
+        return None;
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -380,6 +554,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    if p.failed.load(Ordering::Relaxed) {
+        return false;
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -406,10 +583,18 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+fn effective_wait_budget(base: Duration, explicit: bool, compute: bool, loading: Duration) -> Duration {
+    if explicit {
+        base
+    } else {
+        base.max((if compute { LOADING_FRAME_COMPUTE } else { LOADING_FRAME }).min(loading))
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let budget = wait_budget();
-    if budget.is_zero() || slow(p) {
+    let (base_budget, explicit) = wait_budget_config();
+    if base_budget.is_zero() || slow(p) {
         return;
     }
     // What was waited past the budget since the start, in milliseconds; the
@@ -418,7 +603,7 @@ fn wait(p: &Pending, frame: u64) {
     let compute = p.computes();
     let past_total = &LOADINGS[usize::from(compute)];
     let loading = loading_left(Duration::from_millis(past_total.load(Ordering::Relaxed)));
-    let budget = budget.max((if compute { LOADING_FRAME_COMPUTE } else { LOADING_FRAME }).min(loading));
+    let budget = effective_wait_budget(base_budget, explicit, compute, loading);
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENTS: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
@@ -441,7 +626,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() && !slow(p) {
+    while p.made.get().is_none() && !p.failed.load(Ordering::Relaxed) && !slow(p) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -451,6 +636,8 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    let wait_us = started.elapsed().as_micros() as u64;
+    crate::profiler::add(crate::profiler::Metric::PsoWaitUs, wait_us);
     let waited = started.elapsed().min(left);
     let past = waited.saturating_sub(wait_budget());
     past_total.fetch_add(past.as_millis() as u64, Ordering::Relaxed);
@@ -466,10 +653,7 @@ fn wait(p: &Pending, frame: u64) {
         }
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, wait_us);
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -477,16 +661,26 @@ const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+const EARLY_HEAVY_COMPUTE_BYTES: usize = 8_192;
+
+fn is_heavy_early(p: &Pending) -> bool {
+    p.computes() && p.shaders.iter().any(|s| s.container.len() >= EARLY_HEAVY_COMPUTE_BYTES)
+}
+
 struct Queue {
-    early: VecDeque<Arc<Pending>>,
+    early_fast: VecDeque<Arc<Pending>>,
+    early_heavy: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    heavy_active: usize,
 }
 
 impl Queue {
     const fn new() -> Self {
         Self {
-            early: VecDeque::new(),
+            early_fast: VecDeque::new(),
+            early_heavy: VecDeque::new(),
             requested: VecDeque::new(),
+            heavy_active: 0,
         }
     }
 
@@ -500,20 +694,47 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if is_heavy_early(p) {
+            self.early_heavy.push_back(p.clone());
         } else {
-            self.early.push_back(p.clone());
+            self.early_fast.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        let p = self.requested.pop_front().or_else(|| {
-            // An early entry can have been promoted and claimed already.
-            std::iter::from_fn(|| self.early.pop_front())
+    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
+        let pop_early = |q: &mut VecDeque<Arc<Pending>>| {
+            std::iter::from_fn(|| q.pop_front())
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
-        })?;
+        };
+        let (p, heavy) = if let Some(p) = self.requested.pop_front() {
+            (p, false)
+        } else if let Some(p) = pop_early(&mut self.early_fast) {
+            (p, false)
+        } else if self.heavy_active == 0
+            && let Some(p) = pop_early(&mut self.early_heavy)
+        {
+            self.heavy_active += 1;
+            (p, true)
+        } else {
+            return None;
+        };
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, heavy))
+    }
+
+    fn finish_heavy(&mut self) {
+        self.heavy_active = self.heavy_active.saturating_sub(1);
+    }
+}
+
+struct HeavySlot;
+
+impl Drop for HeavySlot {
+    fn drop(&mut self) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.finish_heavy();
+        AVAILABLE.notify_one();
     }
 }
 
@@ -525,6 +746,9 @@ static AVAILABLE: Condvar = Condvar::new();
 fn start(p: &Arc<Pending>, priority: u8) {
     if p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
+    }
+    if let Some(t) = p.trace_entry() {
+        t.note_queued();
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
@@ -541,11 +765,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, Option<HeavySlot>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        if let Some((p, heavy)) = queue.pop() {
+            drop(queue);
+            return (p, heavy.then(|| HeavySlot));
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -568,7 +793,14 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                     loop {
-                        next().make();
+                        let started = Instant::now();
+                        let (job, _heavy_slot) = next();
+                        job.make();
+                        drop(_heavy_slot);
+                        crate::profiler::add(
+                            crate::profiler::Metric::PsoBuildUs,
+                            started.elapsed().as_micros() as u64,
+                        );
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -658,11 +890,36 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &requested));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap().0, &earlier));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn early_heavy_compute_yields_to_early_fast_pipelines_and_caps_at_one() {
+        let heavy_a = Arc::new(Pending::new(
+            vec![Arc::new(Shader::new("compute", &vec![0u8; EARLY_HEAVY_COMPUTE_BYTES]))],
+            None,
+        ));
+        let heavy_b = Arc::new(Pending::new(
+            vec![Arc::new(Shader::new("compute", &vec![1u8; EARLY_HEAVY_COMPUTE_BYTES]))],
+            None,
+        ));
+        let fast_gfx = Arc::new(Pending::new(
+            vec![Arc::new(Shader::new("vertex", &[0u8; 512]))],
+            None,
+        ));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&heavy_a, EARLY), Some(true));
+        assert_eq!(queue.push(&heavy_b, EARLY), Some(true));
+        assert_eq!(queue.push(&fast_gfx, EARLY), Some(true));
+        assert_eq!(queue.pop().map(|(p, h)| (Arc::ptr_eq(&p, &fast_gfx), h)), Some((true, false)));
+        assert_eq!(queue.pop().map(|(p, h)| (Arc::ptr_eq(&p, &heavy_a), h)), Some((true, true)));
+        assert!(queue.pop().is_none(), "second heavy early compute must wait for the first");
+        queue.finish_heavy();
+        assert_eq!(queue.pop().map(|(p, h)| (Arc::ptr_eq(&p, &heavy_b), h)), Some((true, true)));
     }
 
     #[test]
@@ -674,6 +931,8 @@ mod tests {
         let rt_resolve = b"prefix_CS_RaytracingResolve_suffix".to_vec();
         let rt_activate = b"CS_ScreenProbes_ActivateRays".to_vec();
         let rt_trace = b"CS_RaytraceDirect".to_vec();
+        let rt_collision = b"GpuParticleCollision:CS_CollisionRaytraced_2776e795_Wrapped".to_vec();
+        let rt_distant_shadow = b"rtdirectionalshadows:CS_RTDistantShadowTrace32_Tiled".to_vec();
         let normal = b"CS_Tonemap".to_vec();
 
         let big_cs = make_cs(big_tiled);
@@ -681,6 +940,8 @@ mod tests {
         let resolve_cs = make_cs(rt_resolve);
         let activate_cs = make_cs(rt_activate);
         let trace_cs = make_cs(rt_trace);
+        let collision_cs = make_cs(rt_collision);
+        let distant_shadow_cs = make_cs(rt_distant_shadow);
         let normal_cs = make_cs(normal);
 
         assert!(match_left_out(&big_cs, true, (true, true, true)).is_some());
@@ -690,6 +951,8 @@ mod tests {
         assert!(match_left_out(&activate_cs, false, (false, true, false)).is_some());
         assert!(match_left_out(&trace_cs, false, (false, false, true)).is_some());
         assert!(match_left_out(&trace_cs, false, (true, true, false)).is_none());
+        assert!(match_left_out(&collision_cs, false, (false, false, true)).is_some());
+        assert!(match_left_out(&distant_shadow_cs, true, (true, true, true)).is_none());
         assert!(match_left_out(&normal_cs, true, (true, true, true)).is_none());
     }
 
@@ -697,7 +960,49 @@ mod tests {
     fn igc_try_lock_is_non_blocking_when_mutex_is_held() {
         let held = IGC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(matches!(IGC_LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        // Cached blob loads use their own lock and must never block behind a cold IGC compile.
+        assert!(BLOB_LOAD_LOCK.try_lock().is_ok());
         drop(held);
         assert!(IGC_LOCK.try_lock().is_ok());
+    }
+
+    #[test]
+    fn igc_lock_is_reentrant_on_same_thread() {
+        let _outer = igc_lock();
+        assert!(igc_lock().is_none(), "same thread must not deadlock re-entering igc_lock");
+        assert!(matches!(try_igc_lock(), IgcTryGuard::NotNeeded));
+    }
+
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let bad = Arc::new(Pending::new(Vec::new(), None));
+        let good = Arc::new(Pending::new(Vec::new(), None));
+        let failed = bad.clone();
+        let next = good.clone();
+        let worker = std::thread::spawn(move || {
+            failed.make_with(|| panic!("synthetic pipeline build panic"));
+            next.make_with(|| None);
+        });
+
+        worker.join().expect("the pipeline worker should survive");
+        assert!(matches!(bad.made.get(), Some(None)));
+        assert!(matches!(good.made.get(), Some(None)));
+
+        bad.make_with(|| panic!("the refused pipeline should stay complete"));
+    }
+
+    #[test]
+    fn explicit_wait_budget_is_not_inflated_by_loading_gate() {
+        assert_eq!(parse_wait_budget(Some("0")), (Duration::ZERO, true));
+        assert_eq!(parse_wait_budget(Some("25")), (Duration::from_millis(25), true));
+        assert_eq!(parse_wait_budget(None), (Duration::from_millis(500), false));
+        assert_eq!(
+            effective_wait_budget(Duration::from_millis(25), true, true, Duration::from_secs(12)),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            effective_wait_budget(Duration::from_millis(500), false, true, Duration::from_secs(12)),
+            Duration::from_secs(12)
+        );
     }
 }

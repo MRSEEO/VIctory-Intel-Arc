@@ -304,7 +304,7 @@ pub(crate) fn ready(
             shadow.refresh(list, start, len);
         }
         if writes && (first_write || n >= numbered) {
-            shadow.gpu_writes(list, start, len);
+            shadow.gpu_writes(list, start, len, crate::host::WriteOrigin::FlatMemory);
         }
     }
     if first_read {

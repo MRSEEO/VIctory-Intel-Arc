@@ -536,10 +536,12 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
     };
     let output = d.resources[OUTPUT].resource as This;
     let input = d.resources[0].resource as This;
-    let Some(destination) = crate::resource::host_resource(output) else {
+    let Some(destination) = crate::resource::host_copy(output) else {
         missing_texture(OUTPUT, output);
         return ERROR_PARAMETER;
     };
+    let destination = &destination.texture;
+    list.keep(destination);
     let writable = crate::host::legal_state(destination, HOST_UNORDERED_ACCESS) == HOST_UNORDERED_ACCESS
         && (api.is_some() || xess_handle.is_some() || simple::supports(destination, true));
     let packed_output = if !writable {
@@ -580,11 +582,18 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
             continue;
         }
         let title = r.resource as This;
-        let Some(texture) = crate::resource::host_resource(title) else {
-            missing_texture(i, title);
-            r.resource = std::ptr::null_mut();
-            continue;
+        let source = if i == OUTPUT {
+            None
+        } else {
+            let Some(source) = crate::resource::host_copy(title) else {
+                missing_texture(i, title);
+                r.resource = std::ptr::null_mut();
+                continue;
+            };
+            list.keep(&source.texture);
+            Some(source)
         };
+        let texture = source.as_ref().map_or(destination, |source| &source.texture);
         let (wanted, ffx) = if i == OUTPUT {
             (HOST_UNORDERED_ACCESS, FFX_UNORDERED_ACCESS)
         } else {
@@ -654,15 +663,17 @@ fn simple_dispatch(
     destination: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     packed: Option<&'static rgb9e5::Output>,
 ) -> ReturnCode {
-    let Some(source) = crate::resource::host_resource(input) else {
+    let Some(source) = crate::resource::host_copy(input) else {
         missing_texture(0, input);
         return ERROR_PARAMETER;
     };
+    let source = &source.texture;
     if !simple::supports(source, false) {
         static REPORTED: std::sync::Once = std::sync::Once::new();
         REPORTED.call_once(|| tracing::warn!(?input, "ffx: simple upscale: the colour input cannot be sampled"));
         return ERROR_PARAMETER;
     }
+    list.keep(source);
     crate::list::ensure_state(list, input, HOST_NON_PIXEL_SHADER_RESOURCE);
     let target = match packed {
         Some(p) => p.float(list),

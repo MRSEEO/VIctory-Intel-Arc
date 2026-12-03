@@ -2,6 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use crate::native::HwStage;
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
@@ -166,6 +167,7 @@ pub fn indexed_slots() -> u32 {
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
+    pub stage: HwStage,
     pub pixel: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
@@ -240,6 +242,7 @@ impl Shader {
                 cbuf_ret,
                 res_ret,
             },
+            stage: if pixel { HwStage::Ps } else { HwStage::Vs },
             pixel,
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -504,7 +507,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            self.m.optimise_for_stage(passes, self.stage);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -518,11 +521,12 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
-            // If dead-code elimination removed every wave/quad intrinsic and the
-            // shader has no implicit single-wave LDS dependency, drop `[WaveSize]`
-            // so Intel IGC can pick SIMD16/SIMD8 instead of forcing SIMD32.
-            if !used.wave_ops
+            // If dead-code elimination left zero wave-width-sensitive intrinsics (at most
+            // quad ops, valid for any host wave size >= 4) and the shader has no implicit
+            // single-wave LDS dependency, drop `[WaveSize]` so Intel IGC can pick SIMD16/SIMD8.
+            if !used.non_quad_wave_ops
                 && !self.fixed_wave_lds
+                && (!used.wave_ops || super::lower::host_min_wave() == 0 || super::lower::host_min_wave() >= 4)
                 && super::lower::wave_size_mode() == super::lower::WaveSizeMode::Auto
             {
                 self.wave_size = None;

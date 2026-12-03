@@ -14,13 +14,14 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::Interface;
 
 use super::abi::{
-    XELL_RESULT_SUCCESS, XeLLLib, XellContextHandle, XellFrameReport, XellLatencyMarkerType,
+    XELL_RESULT_SUCCESS, XeLLLib, XellContextHandle, XellFrameReport, XellLatencyMarkerType, XellResult,
     XellSleepParams, load_xell,
 };
 
 struct XeLLRuntime {
     lib: &'static XeLLLib,
     ctx: XellContextHandle,
+    sleep_mode_result: XellResult,
     sim_frame: u32,
     render_frame: u32,
     sim_open: bool,
@@ -72,16 +73,16 @@ fn runtime() -> Option<&'static Mutex<XeLLRuntime>> {
             let min_interval_us = configured_min_interval_us();
             let params = XellSleepParams::new(min_interval_us, true);
             // SAFETY: live XeLL context and valid sleep params.
-            let mode_res = unsafe { (lib.set_sleep_mode)(ctx, &params) };
-            tracing::info!(
-                result = mode_res,
-                min_interval_us,
-                fg_enabled = super::fg_enabled(),
-                "xell: Intel Xe Low Latency initialized"
-            );
+            let sleep_mode_result = unsafe { (lib.set_sleep_mode)(ctx, &params) };
+            if sleep_mode_result == XELL_RESULT_SUCCESS {
+                tracing::info!(min_interval_us, fg_enabled = super::fg_enabled(), "xell: sleep mode enabled");
+            } else {
+                tracing::warn!(result = sleep_mode_result, "xell: xellSetSleepMode refused; latency markers remain active");
+            }
             Some(Mutex::new(XeLLRuntime {
                 lib,
                 ctx,
+                sleep_mode_result,
                 sim_frame: 0,
                 render_frame: 0,
                 sim_open: false,
@@ -119,10 +120,9 @@ pub(crate) fn on_frame_start(frame_token: u64) {
     let Some(lock) = runtime() else {
         return;
     };
-    let should_sleep = super::fg_enabled()
-        || sleep_in_menu_enabled()
-        || crate::host::last_frame_draws() >= 100;
     let mut rt = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let should_sleep = rt.sleep_mode_result == XELL_RESULT_SUCCESS
+        && (super::fg_enabled() || sleep_in_menu_enabled() || crate::host::last_frame_draws() >= 100);
     if rt.sim_open && rt.sim_frame != 0 {
         // SAFETY: live XeLL context.
         unsafe {

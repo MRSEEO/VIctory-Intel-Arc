@@ -116,6 +116,22 @@ fn air() -> f32 {
     })
 }
 
+/// Maximum ratio of the title's own screen-probe diffuse output kept over our
+/// room estimate (`VICTORY_AMBIENT_MOST`, default `4.0`; `0` replaces `light`
+/// cleanly with the estimate so unpopulated screen-probe tiles cannot bleed).
+fn parse_most(set: &str) -> f32 {
+    set.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(4.0)
+}
+
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_most(&std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default()))
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -324,6 +340,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    if (most <= 0.0) {
+        light[p] = pack(found);
+        return;
+    }
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -478,7 +498,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -539,6 +559,10 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.35"), Set::Constant(0.35));
         assert_eq!(parse("constant:nan"), Set::Off);
+        assert_eq!(parse_most(""), 4.0);
+        assert_eq!(parse_most("0"), 0.0);
+        assert_eq!(parse_most("1.5"), 1.5);
+        assert_eq!(parse_most("-1"), 4.0);
     }
 
     #[test]

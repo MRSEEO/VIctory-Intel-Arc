@@ -24,6 +24,8 @@ mod capture;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -41,6 +43,8 @@ pub(crate) mod igdext;
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+#[cfg(windows)]
+mod kept;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -48,8 +52,12 @@ pub mod pipeline;
 mod pool;
 #[cfg(windows)]
 mod primitive;
+#[cfg(windows)]
+pub(crate) mod profiler;
 pub mod query;
 pub mod queue;
+#[cfg(windows)]
+mod reaper;
 #[cfg(windows)]
 pub(crate) mod residency;
 pub mod resource;
@@ -66,9 +74,17 @@ pub mod signature;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+mod texback;
+#[cfg(windows)]
 mod texture;
 #[cfg(windows)]
+mod tiles;
+#[cfg(windows)]
+mod turbo;
+#[cfg(windows)]
 mod watch;
+#[cfg(windows)]
+mod wc;
 #[cfg(all(windows, feature = "xess"))]
 pub mod xess;
 
@@ -78,8 +94,11 @@ pub use host::on_failure;
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    title_memory_reading, title_memory_remapped, title_memory_remapping, writing as kernel_will_write,
+    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,
+    writing as kernel_will_write,
 };
+#[cfg(windows)]
+pub use wc::title_memory_protection;
 
 /// True once at least one 3D world frame (`draws >= 500`) has been presented.
 #[cfg(windows)]

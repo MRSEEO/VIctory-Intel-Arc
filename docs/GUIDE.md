@@ -73,7 +73,9 @@ Because proprietary vendor binaries are never committed to this repository (see 
 
 ## 5. Pre-Build Shaders & Launch on Intel Arc A580
 
-The bundled [launch_arc_a580.cmd](../launch_arc_a580.cmd) script configures all tested Intel Arc A580 8 GB + Windows 10 defaults (`VICTORY_VIEW_LIMIT=1000000`, `VICTORY_WAVE_SIZE_MODE=auto`, `VICTORY_GROUP_SYNC=2`, `VICTORY_HELPER_OWN=1`, `VICTORY_STRIDE_CBV=1`, `VICTORY_INDIRECT_COMPACT=1`, `VICTORY_TEXTURE_MAX_DIM=1024`, `VICTORY_VRAM_CEILING_MB=7168`, `VICTORY_INTEL_CACHED_BLOB=auto`, `VICTORY_XESS=1`, `VICTORY_XELL=1`).
+The bundled [launch_arc_a580.cmd](../launch_arc_a580.cmd) script configures all verified **Intel Arc A580 8 GB + Windows 10** Series S defaults (`VICTORY_CONSOLE=series-s`, `1M` descriptor heap cap, `VICTORY_WAVE_SIZE_MODE=auto`, `VICTORY_SHADER_OPT=63`, `VICTORY_PRECOMPILED_PSO=1`, `VICTORY_TEXTURE_MAX_DIM=1024`, `VICTORY_TEXTURE_BUDGET_MB=3200`, `VICTORY_RENDER_PASS=0`, `VICTORY_TABLE_MEMO=1`, `VICTORY_LATE_WAIT=2`, `VICTORY_INTEL_CACHED_BLOB=auto`, `VICTORY_XESS=1`, `VICTORY_XESS_QUALITY=performance`, `VICTORY_XELL=1`).
+
+On Arc A580 (Series S 720p -> 1080p XeSS Performance, `arc_a580_20261203_175331.log`), this profile reaches **12.0–13.6 fps** in cutscenes and **6.5–6.9 fps** stably through the heavy outdoor/boat scene (`DXGI Dedicated 6.3–6.6 GiB`, `Shared 3.5–3.9 GiB`, **0 TDRs**).
 
 ### Step 1 — Pre-build early pipelines (recommended once after every update)
 
@@ -103,13 +105,14 @@ You can also set `VICTORY_GAME_EXE` or `VICTORY_GAME_DIR` once in your shell ins
 
 | Variable | Default in Launcher | Description |
 | :--- | :--- | :--- |
-| `VICTORY_D3D12_DRED` / `VICTORY_DRED_MARKERS` | `1` / `1` | Crash/TDR telemetry. Set both to `0` for cleaner FPS benchmarking once stable. |
-| `VICTORY_LATE_WAIT` | `0` | Pipeline submission wait depth (`0` = safest; try `1`–`3` for A/B FPS testing). |
+| `VICTORY_D3D12_DRED` / `VICTORY_DRED_MARKERS` | `0` / `0` | Crash/TDR telemetry (`0` by default for normal FPS runs; set `1` when debugging a TDR). |
+| `VICTORY_LATE_WAIT` | `2` | Pipeline submission wait depth (`2` = verified Series S balance; reduce to `0` if troubleshooting hangs). |
+| `VICTORY_PRECOMPILED_PSO` | `1` | Precompiled Xbox `0x1c8`/`0x218` PSO decoders (`0` restores legacy `E_NOTIMPL` stream-only fallback; `VICTORY_PRECOMPILED_GRAPHICS`/`_COMPUTE` isolate slots). |
 | `VICTORY_AMBIENT` | `0.5` | Indirect lighting stand-in while RT/BVH is off (`constant:0.35` for dark interiors, `0` when RT is on). |
-| `VICTORY_XESS` / `VICTORY_XESS_QUALITY` | `1` / `quality` | Intel XeSS-SR (`quality` / `balanced` / `performance`); set `0` to fall back to `VICTORY_FFX_DIR` or `VICTORY_FFX_SIMPLE=1`. |
+| `VICTORY_XESS` / `VICTORY_XESS_QUALITY` | `1` / `performance` | Intel XeSS-SR (`performance` / `balanced` / `quality`); set `0` to fall back to `VICTORY_FFX_DIR` or `VICTORY_FFX_SIMPLE=1`. |
 | `VICTORY_XESS_FG` | `0` | Experimental strict 1:1 XeSS Frame Generation (`libxess_fg.dll` required). |
 | `VICTORY_VIEW_BYTES` / `VICTORY_HEAP_SYNC` / `VICTORY_VIEW_GUARD` | `1` / `1` / `1` | Core 3D geometry/prop coherence passes (set `0` individually only for A/B bisection). |
-| `VICTORY_SKIP_INTRO` | `0` | `1` (or `--no-intro`) skips pre-3D-world Bink startup videos. |
+| `VICTORY_SKIP_INTRO` | `0` | `--no-intro` sets `3` (skips up to 3 pre-world Bink startup videos). |
 
 ---
 
@@ -142,7 +145,7 @@ target\release\victory.exe run --console series-s C:\Titles\MyXboxTitle\<title>.
 | Crash ~3 seconds after launch / OOM | Increase Windows page file to 32–48 GB and close background browsers/apps. |
 | `X3506` or `vs_5_1` compiler error | Copy x64 `d3dcompiler_47.dll` from a recent Windows SDK (`Redist\D3D\x64`) beside `victory.exe`. |
 | Stale cache errors after updating | Delete `%LOCALAPPDATA%\victory\cache\pipelines` and re-run `launch_arc_a580.cmd --prebuild-fast`. |
-| Device removed / TDR after ~1 minute | Ensure `VICTORY_LATE_WAIT=0`, `VICTORY_D3D12_DRED=1`, `VICTORY_DRED_MARKERS=1`, and open an issue with `%LOCALAPPDATA%\victory\logs\arc_a580_*.log`. |
+| Device removed / TDR after ~1 minute | Set `VICTORY_LATE_WAIT=0`, `VICTORY_D3D12_DRED=1`, `VICTORY_DRED_MARKERS=1`, and open an issue with `%LOCALAPPDATA%\victory\logs\arc_a580_*.log`. |
 | Controller not responding | Plug in the controller **before** launching `victory.exe`. |
 
 ---

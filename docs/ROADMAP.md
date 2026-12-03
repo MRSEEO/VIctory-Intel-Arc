@@ -1,6 +1,6 @@
 # Roadmap & Known Issues — Intel Arc A580 8 GB (Windows 10 + Agility SDK)
 
-**Last updated:** 2026-11-28  
+**Last updated:** 2026-12-03 (`75aa418` / `arc_a580_20261203_175331.log`)  
 **Full engineering log:** [docs/ARC_A580_PORT_LOG.md](ARC_A580_PORT_LOG.md) · **Shader recovery details:** [docs/ARC_A580_SHADER_PLAN.md](ARC_A580_SHADER_PLAN.md)
 
 ---
@@ -19,55 +19,31 @@
   - `d16` integer typed buffer support (`STRIDE_ABI_VERSION=3`, eliminating spiking/jumping triangles and mesh deformation).
   - Wave32 `resource.rs` `lanes.guards` fix recovering `CS_AlphTransmissionPrefilterMip` (`#2da4beb386509b77`).
 - [x] **Live Upscaling & Sharded Pre-build:** Working Intel **XeSS-SR (XMX) + XeLL** (`--features xess`), per-PSO atomic `.pso` cache (`Get Cached Blob`), 4-shard `--prebuild` / `--prebuild-fast` with 90 s IGC watchdog (`warm-bad.txt`), and opt-in pre-world Bink intro skip (`VICTORY_SKIP_INTRO=1`).
-- [x] **Automated Test Suite & Asset Policy:** `240` `victory-shader` tests + `186` `victory-gpu` tests passing on live Intel Arc A580 hardware, `0` clippy warnings, strict Rule #1 zero-asset policy (`cargo xtask policy`).
+- [x] **Automated Test Suite & Asset Policy:** On `75aa418` (`perf/neon-draw-encode-memo-and-dyn`), Clippy (`--locked --all-targets -- -D warnings`, default & `xess,diagnostics`) passed with 0 warnings; `victory-shader --lib` passed (`258+`), `victory-gpu --lib` passed `360/361` (1 ignored, 1 pre-existing `igdext` host-memory assertion), release `--features xess` builds cleanly, and `cargo xtask policy` enforces Rule #1 zero-asset hygiene.
+- [x] **DONE — Priority 1 (CPU/GPU Host Hot-Path & Visual Coherence):** Completed `host/aside` R2 descriptor sweep, `VICTORY_TABLE_MEMO=1` + `host/place` + `host/card_steps` + `host/send` optimizations, `buffer_barriers` coalescing (`~24.4k -> ~315` emitted/f), `reaper` background offloading, `GetWriteWatch` guard fast-paths (`0` failed calls), `VICTORY_RENDER_PASS=0` watchdog fix, `VICTORY_EMPTY_CONSTANTS=null` black-terrain-tile fix, and `Batch E-2` compute passes (cutscenes reached **12.0–13.6 fps**, heavy outdoor/boat scene reached stable **6.5–6.9 fps** at `0` TDRs in `175331.log`).
+- [x] **DONE — Priority 2 (8 GB VRAM Streaming, Tiled Mips, UAVs & Precompiled PSOs):** Implemented `tiles.rs` levels-on-demand (`VICTORY_LEVELS_MIN_KB=256`), physical VRAM R1 drain (`pool.rs`/`residency.rs`), `texture/ahead` COPY-queue first uploads + `VICTORY_TEXTURE_BUDGET_MB=3200` starvation fix (eliminated cutscene texture blinking; `DXGI Dedicated 6.3–6.6 / ~7.0 GiB`, `Shared 3.5–3.9 GiB`), placed 2D/3D texture UAV mirroring (`PR #2`), and `0x1c8`/`0x218` precompiled PSOs (`75aa418`, matching warm visuals & `0` pending).
+- [x] **DONE — Priority 3 (`igdext64.dll` Triage):** `_INTC_D3D12_GetCachedBlob` works cleanly ON by default; `Auto` breadcrumbs guarded (`BreadcrumbsMode::Auto => false`); `VICTORY_CPU_VISIBLE_VRAM_MB=128` live-tested (`155216.log`: inflated `Shared` `3.85->4.58 GiB` and corrupted streamed textures) -> **abandoned (`=0` permanent)**; `VICTORY_INTEL_THROTTLE=0` kept off.
 
 ---
 
 ## Open Issues & Priority Work (Contributions / PRs Welcome!)
 
-### Priority 1 — Frame Rate & CPU/GPU Bottlenecks (Currently ~2.6–2.8 fps / 359 ms/frame on Arc A580)
-Latest breakdown (`arc_a580_20261128_042325.log`, 6,061 draws/frame):
-- `139.9 ms` GPU time
-- `109.1 ms` CPU prepare (`50.1 ms` buffer copies `106.4 MB`, `2.4 ms` textures `4.9 MB`)
-- `69.2 ms` `sync_heaps` (`1,112` changed heap pages, `69.5 MB` scanned/frame)
-- `46.1 ms` `heap_buffers` pass
-- `30.5 ms` GPU readback (`27.8 MB/frame`)
+### Priority 1 — Further Frame Rate Optimization (Outdoor/Boat Scene & Host CPU)
 
-**Tasks:**
-- [ ] **Optimize `sync_heaps` (`69 ms/frame`) and `heap_buffers` (`46 ms/frame`):**
-  - Port parallel / multi-threaded slot mirroring (`land::each_view`) and list-level view caching (`make_listed` / `list_views`) for descriptor tables.
-  - Reduce redundant page scans in `descriptor::sync_heaps` (skip known draw-table page ranges faster; avoid re-mirroring unchanged words).
-- [ ] **Reduce CPU->GPU copy overhead (`50 ms / 106 MB/frame`) & readback (`30.5 ms / 27.8 MB/frame`):**
-  - Evaluate `VICTORY_CARD_REHASH_RUNS=1`, `VICTORY_JOIN_COPIES=1`, and `VICTORY_LATE_WAIT=1..3` stability/FPS trade-offs on Arc A580.
-  - Port lightweight GPU span profiler (`VICTORY_CARD_SPANS=1`) and async timestamp Top-10 PSO profiler (`VICTORY_PROFILE=1`) to pinpoint the `140 ms` GPU hotspots.
-- [ ] **A/B Performance Tuning:**
-  - Benchmark `VICTORY_D3D12_DRED=0` + `VICTORY_DRED_MARKERS=0` (currently ON by default in `launch_arc_a580.cmd` for crash telemetry).
-  - Benchmark `VICTORY_SHADER_OPT=127` (wide vector loads), `VICTORY_PORT_CBV=2` (1M-heap-safe mode), `VICTORY_XESS_QUALITY=balanced|performance`, and opt-in 1:1 `VICTORY_XESS_FG=1`.
+Current live Series S (`launch_arc_a580.cmd` + XeSS Performance, `arc_a580_20261203_175331.log`): **12.0–13.6 fps** (`73–84 ms/frame`) in cutscenes and **6.5–6.9 fps** (`145–154 ms/frame`, `3.5k–3.9k` draws) in the heavy outdoor/boat scene (`0` TDRs). Remaining hotspots to push outdoor >10 fps:
 
-### Priority 2 — Faster Bindless Texture Streaming & Lighting on 8 GB VRAM
-- [ ] **Accelerate bindless texture streaming under 8 GB VRAM pressure:**
-  - Textures stream in reliably now (`32,302` uploaded, `22,004` queued), but initial convergence is slow and some clothing/surface patches remain low-mip for several seconds.
-  - Investigate background copy-queue uploads (`VICTORY_UPLOAD_AHEAD`) and smarter priority/eviction heuristics under the `6.6 / 7.0 GiB` ceiling.
-- [ ] **Interior / Indirect Lighting:**
-  - Port `placed unordered texture view` mirroring (including `dimension=3` 3D volume textures) to fix `WARN placed unordered texture view not mirrored` and improve dark shadowed faces/interiors without relying solely on `VICTORY_AMBIENT`.
-- [ ] **1M Descriptor Heap Dynamic Slot Pressure in Open World:**
-  - Monitor `no free dynamic descriptor slots` during long open-world traversal and evaluate rebalancing `VICTORY_DYNAMIC_SLOTS` if dynamic allocations saturate on 1M-capped heaps.
+- [ ] **Optimize remaining heavy compute kernels on DG2:**
+  - `5dc3b25986622949` (water compute: up to **`38.5–40.6 ms`** in the heavy boat scene `F#3540`), `915ed81ea580a276` (`6.4–8.3 ms`), `87df99711607dd60` (`6.9 ms`), and `0a5ecfee6b79e13b` (`6.0–20.0 ms`).
+- [ ] **Remaining host CPU & dynamic slot tuning:**
+  - Further trim `draw_encode(thr)` / `submit_prep` per-frame work and monitor `dynamic descriptor slots` headroom under 1M-capped heaps (`145k/262k` free in `175331.log`).
 
-### Priority 3 — Fix Intel `igdext64.dll` Driver `0xc0000005` for Disabled Extensions
-Three `igdext64.dll` extensions pass isolated unit tests on Arc A580 but hit an access violation (`0xc0000005`) inside Intel's extension DLL during full title runs and are currently defaulted to `0` in `launch_arc_a580.cmd`:
-- [ ] **`VICTORY_CPU_VISIBLE_VRAM_MB`** (`_INTC_D3D12_CreateCommittedResource1` CPU-Visible VRAM over ReBAR)
-- [ ] **`VICTORY_INTEL_THROTTLE`** (`_INTC_D3D12_CreateCommandQueue` `MAX_PERFORMANCE = 255`)
-- [ ] **`VICTORY_INTEL_BREADCRUMBS`** (`_INTC_EnableGpuCrashDumps` / `_INTC_D3D12_SetEventMarker`)
-
-*(Note: `_INTC_D3D12_GetCachedBlob` works cleanly and is ON by default.)*
-
-### Priority 4 — Remaining 31 Refused `0x80070057` Pipelines & Quarantined Shaders
+### Priority 2 — Remaining Refused Pipelines (`0x80070057`) & Quarantined Shaders (`warm-bad.txt`)
 See [docs/ARC_A580_SHADER_PLAN.md](ARC_A580_SHADER_PLAN.md) for exact hashes and root causes:
 - [ ] **25 pipelines requiring `AtomicInt64OnTypedResourceSupported`** (24 `PS_*AlphaPrepass*`/`PS_WindshieldWiperMask` mesh pairs + `CS_VisHair` `#b6df66af105d8b2d`): evaluate raw-buffer / 32-bit split emulation on Xe-HPG.
 - [ ] **4 Wave64 LDS compute shaders & 2 FP64 water compute shaders**: safe Wave32 lowering without `VICTORY_WAVE_WIDE` + paired-FP32 emulation for hardware without FP64.
 - [ ] **5 `warm-bad.txt` compute shaders + `CS_ShadowRenderTiled`**: DXIL size/`phi` reduction and SIMD16/8 unlocking so Intel IGC compiles them in `< 5 s`.
 
-### Priority 5 — Multi-GPU Testing & Ray Tracing / BVH (Future)
+### Priority 3 — Multi-GPU Testing & Ray Tracing / BVH (Future)
 - [ ] **Community Hardware Matrix:** Collect reports on Intel Arc A380 / A750 / A770, Battlemage B570 / B580 (where FP64 / SER / OMM / cache sizes differ), Intel Arc iGPUs (Meteor Lake / Lunar Lake), NVIDIA, and AMD on Windows 10 & 11.
 - [ ] **Ray Tracing / BVH (`VICTORY_BVH_BUILDER=1`):** Re-enable incrementally only after VRAM headroom (`<= 7.2 GB`) and baseline FPS targets are met, maintaining strict Xe-HPG RTU/SLM L1 isolation (no `groupshared` in `RayQuery` kernels, `MaxRecursionDepth = 1`).
 

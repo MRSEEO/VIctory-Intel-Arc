@@ -1697,55 +1697,102 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         v.validate(&mut copy).expect("DXIL validation failed");
     }
 
-    let cases: &[(f64, f32)] = &[(1.25, 5.0), (-0.75, -3.0)];
+    let cases: &[(f64, f32)] = &[
+        (1.25, 5.0),
+        (-0.75, -3.0),
+        (0.0, 0.0),
+        (1e-20, 4e-20),
+        (1e20, 4e20),
+    ];
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // Also lower with `host_doubles == false` (pure-i32 path for GPUs without FP64 like Arc A580).
+    let soft_shader = {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lower::TEST_HOST_DOUBLES.with(|c| c.set(None));
+            }
+        }
+        lower::TEST_HOST_DOUBLES.with(|c| c.set(Some(false)));
+        let _reset = Reset;
+        let soft = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("soft f64 lower");
+        let sh = HostShader {
+            stage: HwStage::Cs,
+            dxil: soft.dxil,
+            user_data: soft.user_data,
+            samplers: soft.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: soft.root_cbvs,
+            root_srvs: soft.root_srvs,
+            root_uavs: soft.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = sh.dxil.clone();
+            v.validate(&mut copy).expect("soft f64 DXIL validation failed");
+        }
+        sh
+    };
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
             continue;
         };
-        if !host.supports_f64() {
-            eprintln!("{label}: no FP64 shader support (DoublePrecisionFloatShaderOps=false); skipped");
-            continue;
-        }
-        let (root, pso) = match host.compute_pipeline(&shader) {
-            Ok(p) => p,
-            // WARP does not support fixed WaveSize(32) on SM 6.6.
-            Err(e) if warp => {
-                eprintln!("{label}: compute_pipeline skipped ({e})");
-                continue;
+        let active_shader = if host.supports_f64() { &shader } else { &soft_shader };
+        for (mode, sh) in [
+            ("auto", active_shader),
+            ("soft-f64", &soft_shader),
+        ] {
+            let (root, pso) = match host.compute_pipeline(sh) {
+                Ok(p) => p,
+                // WARP does not support fixed WaveSize(32) on SM 6.6.
+                Err(e) if warp => {
+                    eprintln!("{label}/{mode}: compute_pipeline skipped ({e})");
+                    continue;
+                }
+                Err(e) => panic!("{label}/{mode}: compute_pipeline failed: {e}"),
+            };
+            for &(x, want) in cases {
+                let b = x.to_bits();
+                let inputs = [b as u32, (b >> 32) as u32, 0, 0];
+                let mut ud = vec![0u32; sh.user_data_dwords().max(1) as usize];
+                for u in &sh.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) => inputs[u.dword as usize],
+                        (RootType::Table, 1) => 0,
+                        other => panic!("unexpected user data {other:?}"),
+                    };
+                }
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(ud))],
+                            views: &[View::RawUav(1)],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}/{mode}: dispatch failed: {e}"));
+                assert_eq!(
+                    out[0][0],
+                    want.to_bits(),
+                    "{label}/{mode}: wave f64 sum({x}) = {:#010x}, want {:#010x}",
+                    out[0][0],
+                    want.to_bits(),
+                );
             }
-            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
-        };
-        for &(x, want) in cases {
-            let b = x.to_bits();
-            let inputs = [b as u32, (b >> 32) as u32, 0, 0];
-            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-            for u in &shader.user_data {
-                ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Constants, 0) => inputs[u.dword as usize],
-                    (RootType::Table, 1) => 0,
-                    other => panic!("unexpected user data {other:?}"),
-                };
-            }
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots: vec![(0, Root::Constants(ud))],
-                        views: &[View::RawUav(1)],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            assert_eq!(
-                out[0][0],
-                want.to_bits(),
-                "{label}: wave f64 sum({x}) = {:#010x}, want {:#010x}",
-                out[0][0],
-                want.to_bits(),
-            );
         }
     }
 }

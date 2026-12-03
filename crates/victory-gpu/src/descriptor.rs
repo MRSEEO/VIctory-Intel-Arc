@@ -48,10 +48,14 @@ struct Placement {
 #[repr(C)]
 pub(crate) struct Heap {
     object: Object,
+    backing: std::sync::Arc<HeapBacking>,
+}
+
+pub(crate) struct HeapBacking {
     desc: HeapDesc,
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
-    memory: Option<Memory>,
+    _memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
@@ -65,12 +69,32 @@ pub(crate) struct Heap {
     written: Option<crate::watch::Tracked>,
 }
 
+// SAFETY: the backing owns the address range without exposing Rust references to its bytes.
+unsafe impl Send for HeapBacking {}
+// SAFETY: shared bookkeeping is synchronized; scans read descriptor bytes via the host helpers.
+unsafe impl Sync for HeapBacking {}
+
+impl Heap {
+    #[cfg(windows)]
+    pub(crate) fn backing(&self) -> std::sync::Arc<HeapBacking> {
+        self.backing.clone()
+    }
+}
+
+impl std::ops::Deref for Heap {
+    type Target = HeapBacking;
+
+    fn deref(&self) -> &Self::Target {
+        &self.backing
+    }
+}
+
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
 }
 
-impl Heap {
+impl HeapBacking {
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -117,6 +141,12 @@ impl Heap {
         let index = at / step;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
+
+    /// Whether this heap owns its CPU backing allocation (cannot be unmapped while alive).
+    #[cfg(windows)]
+    pub(crate) fn is_owned(&self) -> bool {
+        self._memory.is_some()
+    }
 }
 
 const VIEWS_KIND: u32 = 0;
@@ -127,7 +157,20 @@ const SHADER_VISIBLE: u32 = 1;
 /// start, end, heap. Held shared by `mirror`, `make_waiting`, and `sync_heaps`,
 /// and exclusively only when heaps are created or dropped.
 #[cfg(windows)]
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+struct RegisteredHeap {
+    end: u64,
+    object: usize,
+    backing: std::sync::Arc<HeapBacking>,
+}
+
+#[cfg(windows)]
+static SHADER_HEAPS: std::sync::RwLock<Vec<RegisteredHeap>> = std::sync::RwLock::new(Vec::new());
+
+#[cfg(windows)]
+fn shader_heap_snapshot() -> Vec<(u64, std::sync::Arc<HeapBacking>)> {
+    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner())
+        .iter().map(|heap| (heap.end, heap.backing.clone())).collect()
+}
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` read-locked so `Heap::drop`
@@ -135,15 +178,10 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 #[cfg(windows)]
 fn mirror(handle: u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(&(_, _, at)) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-    else {
+    let Some(heap) = heaps.iter().find(|h| (h.backing.start..h.end).contains(&handle)) else {
         return;
     };
-    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
-    // the write lock on `SHADER_HEAPS`.
-    let heap = unsafe { &*(at as *const Heap) };
+    let heap = &heap.backing;
     let Some(index) = heap.index(handle) else {
         return;
     };
@@ -165,11 +203,8 @@ fn has_shader_slot(handle: u64) -> bool {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     heaps
         .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-        .is_some_and(|&(_, _, at)| {
-            // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is read-locked.
-            unsafe { &*(at as *const Heap) }.index(handle).is_some()
-        })
+        .find(|h| (h.backing.start..h.end).contains(&handle))
+        .is_some_and(|h| h.backing.index(handle).is_some())
 }
 
 /// Whether [`sync_heaps`] is enabled (`VICTORY_HEAP_SYNC=0` disables it).
@@ -178,6 +213,49 @@ fn sync_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0"))
 }
+
+/// Whether [`sync_heaps`] fans out dirty-page scanning and mirroring across the
+/// persistent `turbo` worker pool (`VICTORY_HEAP_SYNC_PARALLEL=0` disables for A/B).
+#[cfg(windows)]
+fn sync_parallel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_PARALLEL").is_none_or(|v| v != "0"))
+}
+
+/// Sorts and merges overlapping or touching `[from, to)` byte ranges so
+/// page chunks passed to parallel `Copied::changes` are strictly disjoint.
+#[cfg(windows)]
+fn join_byte_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        if next.0 > last.1 {
+            return false;
+        }
+        last.1 = last.1.max(next.1);
+        true
+    });
+}
+
+/// Per-chunk results collected by one parallel worker in [`sync_heaps`].
+#[cfg(windows)]
+#[derive(Default)]
+struct SyncPart {
+    pages: u64,
+    views: u64,
+    bytes: u64,
+    looked: u64,
+    tabled: u64,
+    nothing: u64,
+    nulls: Vec<u32>,
+    make: Vec<(u32, [u32; 3])>,
+    wait: Vec<u32>,
+    kinds: [u64; 5],
+}
+
+#[cfg(windows)]
+const SYNC_BEFORE_CHUNK: usize = 64;
+#[cfg(windows)]
+const SYNC_MAKE_CHUNK: usize = 64;
 
 /// Mirrors descriptor records copied directly into placed shader-visible heaps
 /// as plain CPU bytes (without `Create*View` or `CopyDescriptors`).
@@ -194,14 +272,14 @@ pub(crate) fn sync_heaps() {
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut kinds = [0u64; 5];
     let frame = crate::frame::current();
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut page_bytes: Vec<u8> = Vec::new();
-    let mut changed: Vec<u32> = Vec::new();
-    let mut make: Vec<u32> = Vec::new();
+    let parallel = sync_parallel();
+    let heaps = shader_heap_snapshot();
+    let mut nulls: Vec<u32> = Vec::new();
+    let mut make: Vec<(u32, [u32; 3])> = Vec::new();
     let mut wait: Vec<u32> = Vec::new();
-    for &(start, end, at) in heaps.iter() {
-        // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is read-locked.
-        let heap = unsafe { &*(at as *const Heap) };
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    for (end, heap) in heaps {
+        let start = heap.start;
         let (Some(Some(host)), Some(written), Some(step)) =
             (heap.host.get(), &heap.written, increment(heap.desc.kind))
         else {
@@ -212,44 +290,107 @@ pub(crate) fn sync_heaps() {
         // never mirror raw writes past `host.count()`.
         let mirrored_count = heap.desc.count.min(host.count());
         let before = host.copied_before(frame);
-        for &index in &before {
-            if host.copied_tabled(index, frame) {
-                tabled += 1;
+        if !before.is_empty() {
+            let owned = heap.is_owned();
+            let of_tables = std::sync::atomic::AtomicU64::new(0);
+            let run_before = |chunk: &[u32]| {
+                let mut local_tabled = 0u64;
+                for &index in chunk {
+                    if host.copied_tabled(index, frame) {
+                        local_tabled += 1;
+                    } else if owned {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    } else {
+                        // Safe read: delayed slots may belong to a page unmapped since.
+                        host.mirror_safe(index, start + u64::from(index) * step, false);
+                    }
+                }
+                if local_tabled != 0 {
+                    of_tables.fetch_add(local_tabled, Relaxed);
+                }
+            };
+            if parallel && before.len() > SYNC_BEFORE_CHUNK {
+                let chunks = before.len().div_ceil(SYNC_BEFORE_CHUNK);
+                crate::turbo::parallel_for(chunks, |n| {
+                    let lo = n * SYNC_BEFORE_CHUNK;
+                    let hi = (lo + SYNC_BEFORE_CHUNK).min(before.len());
+                    run_before(&before[lo..hi]);
+                });
             } else {
-                host.mirror(index, start + u64::from(index) * step, false);
-                mirrored += 1;
-                kinds[4] += 1;
+                run_before(&before);
             }
+            let of_tables = of_tables.into_inner();
+            tabled += of_tables;
+            let done = before.len() as u64 - of_tables;
+            mirrored += done;
+            kinds[4] += done;
         }
+        nulls.clear();
         make.clear();
         wait.clear();
-        let taken = written.take(start as usize, end as usize);
-        let samplers = heap.samplers();
-        let mut copied = host.copied_begin(step as usize);
+        parts.clear();
+        let mut taken = written.take(start as usize, end as usize);
+        join_byte_ranges(&mut taken);
         for (range_from, range_end) in taken {
-            let mut page = range_from & !(crate::watch::PAGE - 1);
-            while page < range_end {
-                let from = page.max(range_from);
-                let to = (page + crate::watch::PAGE).min(range_end);
-                page += crate::watch::PAGE;
-                page_bytes.resize(to - from, 0);
-                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
-                    continue;
-                }
-                pages += 1;
-                views += u64::from(crate::watch::guarded(from, to));
-                bytes += (to - from) as u64;
+            let mut at = range_from;
+            while at < range_end {
+                let next_page = (at & !(crate::watch::PAGE - 1)) + crate::watch::PAGE;
+                parts.push((at, next_page.min(range_end)));
+                at = next_page;
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let samplers = heap.samplers();
+        let copied = host.copied_begin(step as usize);
+        let scan_chunk = |chunk: &[(usize, usize)]| -> SyncPart {
+            let mut out = SyncPart::default();
+            let mut page_bytes: Vec<u8> = Vec::new();
+            let mut changed: Vec<u32> = Vec::new();
+            let mut last_guard: Option<(usize, bool)> = None;
+            for &(from, to) in chunk {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 let first = ((from - start as usize) as u64)
                     .div_ceil(step)
                     .max(slots.start);
+                let avail_bytes = to.saturating_sub((start + first * step) as usize);
+                let count = (avail_bytes as u64 / step).min(slots.end.saturating_sub(first));
+                if count == 0 {
+                    continue;
+                }
+                if !samplers && host.all_tabled_and_empty(first..first + count, frame) {
+                    out.pages += 1;
+                    out.looked += count;
+                    out.tabled += count;
+                    continue;
+                }
+                page_bytes.resize(to - from, 0);
+                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    continue;
+                }
+                out.pages += 1;
+                let block = from / crate::watch::PAGE;
+                let guarded = match last_guard {
+                    Some((b, g)) if b == block => g,
+                    _ => {
+                        let g = crate::watch::guarded(from, to);
+                        last_guard = Some((block, g));
+                        g
+                    }
+                };
+                out.views += u64::from(guarded);
+                out.bytes += (to - from) as u64;
                 let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
                     continue;
                 };
-                let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                looked += count;
+                out.looked += count;
                 changed.clear();
-                copied.changes(first as u32, &records[..(count * step) as usize], &mut changed);
+                // SAFETY: `parts` came from merged non-overlapping ranges and each
+                // record lies wholly in one range (`[first .. first + count)` is disjoint).
+                unsafe {
+                    copied.changes(first as u32, &records[..(count * step) as usize], &mut changed);
+                }
                 for &index in &changed {
                     let at_off = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -258,45 +399,111 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
-                    if !samplers && word(0) == VIEW_TAG {
-                        if host.copied_tabled(index, frame) {
-                            tabled += 1;
-                            continue;
+                    let words = [word(0), word(1), word(2)];
+                    if words[0] != VIEW_TAG {
+                        if host.shows_none(index) {
+                            out.nothing += 1;
+                        } else {
+                            out.nulls.push(index);
+                            out.kinds[if samplers { 3 } else { 0 }] += 1;
                         }
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            wait.push(index);
-                            continue;
-                        }
-                    }
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
-                        kinds[0] += 1;
                         continue;
                     }
-                    make.push(index);
-                    kinds[if samplers {
+                    if !samplers {
+                        if host.copied_tabled(index, frame) {
+                            out.tabled += 1;
+                            continue;
+                        }
+                        if matches!(words[2] >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                            out.wait.push(index);
+                            continue;
+                        }
+                    }
+                    out.make.push((index, words));
+                    out.kinds[if samplers {
                         3
-                    } else if word(0) != VIEW_TAG {
-                        0
-                    } else if word(2) >> KIND_SHIFT == 0 {
+                    } else if words[2] >> KIND_SHIFT == 0 {
                         1
                     } else {
                         2
                     }] += 1;
                 }
             }
-        }
+            out
+        };
+        let total_bytes: usize = parts.iter().map(|&(f, t)| t - f).sum();
+        let found: Vec<SyncPart> = if parallel && parts.len() > 1 && total_bytes > (32 << 10) {
+            let target_chunks = 24usize.min(parts.len());
+            let chunk_bytes = (total_bytes / target_chunks).clamp(16 << 10, 128 << 10);
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(target_chunks);
+            let mut start_i = 0usize;
+            let mut acc = 0usize;
+            for (i, &(f, t)) in parts.iter().enumerate() {
+                acc += t - f;
+                if acc >= chunk_bytes || i + 1 == parts.len() {
+                    ranges.push((start_i, i + 1));
+                    start_i = i + 1;
+                    acc = 0;
+                }
+            }
+            let slots_out: Vec<std::sync::OnceLock<SyncPart>> =
+                (0..ranges.len()).map(|_| std::sync::OnceLock::new()).collect();
+            crate::turbo::parallel_for(ranges.len(), |n| {
+                let (a, b) = ranges[n];
+                let _ = slots_out[n].set(scan_chunk(&parts[a..b]));
+            });
+            slots_out
+                .into_iter()
+                .filter_map(|slot| slot.into_inner())
+                .collect()
+        } else {
+            vec![scan_chunk(&parts)]
+        };
         drop(copied);
-        mirrored += make.len() as u64;
-        later += wait.len() as u64;
-        for &index in &make {
-            host.mirror(index, start + u64::from(index) * step, false);
+        for mut part in found {
+            pages += part.pages;
+            views += part.views;
+            bytes += part.bytes;
+            looked += part.looked;
+            tabled += part.tabled;
+            kinds[0] += part.nothing;
+            later += part.wait.len() as u64;
+            mirrored += (part.nulls.len() + part.make.len()) as u64;
+            nulls.append(&mut part.nulls);
+            wait.append(&mut part.wait);
+            make.append(&mut part.make);
+            for (kind, n) in kinds.iter_mut().zip(part.kinds) {
+                *kind += n;
+            }
+        }
+        if !nulls.is_empty() {
+            host.clear_slots_batch(&nulls);
+        }
+        if !make.is_empty() {
+            let run_make = |chunk: &[(u32, [u32; 3])]| {
+                for &(index, words) in chunk {
+                    host.mirror_words(index, start + u64::from(index) * step, words, false);
+                }
+            };
+            if parallel && make.len() > SYNC_MAKE_CHUNK {
+                let chunks = make.len().div_ceil(SYNC_MAKE_CHUNK);
+                crate::turbo::parallel_for(chunks, |n| {
+                    let lo = n * SYNC_MAKE_CHUNK;
+                    let hi = (lo + SYNC_MAKE_CHUNK).min(make.len());
+                    run_make(&make[lo..hi]);
+                });
+            } else {
+                run_make(&make);
+            }
         }
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
         }
     }
-    drop(heaps);
     let micros = started.elapsed().as_micros() as u64;
+    crate::profiler::add(crate::profiler::Metric::SyncHeapsUs, micros);
+    crate::profiler::add(crate::profiler::Metric::SyncPages, pages);
+    crate::profiler::add(crate::profiler::Metric::SyncReadBytes, bytes);
     for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros, tabled, later]) {
         count.fetch_add(n, Relaxed);
     }
@@ -363,16 +570,71 @@ fn changed_slots(
     first.min(last)..last
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+fn dynamic_backing(heap: usize, id: u64) -> Option<std::sync::Arc<HeapBacking>> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is read-locked.
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    let backing = &heaps.iter().find(|h| h.object == heap)?.backing;
+    let host = backing.host.get()?.as_ref()?;
+    (host.id() == id).then(|| backing.clone())
+}
+
+/// Groups `(heap, id, first, n)` dynamic slot allocations by `(heap, id)`.
+fn group_release_batches(items: &[(usize, u64, u32, u32)]) -> Vec<((usize, u64), Vec<(u32, u32)>)> {
+    let mut grouped: Vec<((usize, u64), Vec<(u32, u32)>)> = Vec::new();
+    for &(heap, id, first, n) in items {
+        if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| *k == (heap, id)) {
+            list.push((first, n));
+        } else {
+            grouped.push(((heap, id), vec![(first, n)]));
+        }
+    }
+    grouped
+}
+
+/// Returns an untouched dynamic slab tail immediately under the ABA heap-id check.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_unused(heap: usize, id: u64, first: u32, n: u32) {
+    if n == 0 {
+        return;
+    }
+    if let Some(backing) = dynamic_backing(heap, id)
+        && let Some(Some(host)) = backing.host.get()
     {
-        host.release(first, n);
+        host.release_unused(first, n);
+    }
+}
+
+/// Gives back a whole list's dynamic slot allocations under a single
+/// backing snapshot per heap. Entries whose `id` no longer matches are ignored.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: &[(usize, u64, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let (first_heap, first_id) = (items[0].0, items[0].1);
+    if items.iter().all(|&(h, id, _, _)| h == first_heap && id == first_id) {
+        if let Some(backing) = dynamic_backing(first_heap, first_id)
+            && let Some(Some(host)) = backing.host.get()
+        {
+            let mut ranges = [(0u32, 0u32); 64];
+            let mut idx = 0;
+            while idx < items.len() {
+                let take = (items.len() - idx).min(ranges.len());
+                for (dst, &(_, _, first, n)) in ranges[..take].iter_mut().zip(&items[idx..idx + take]) {
+                    *dst = (first, n);
+                }
+                host.release_batch(&ranges[..take]);
+                idx += take;
+            }
+        }
+        return;
+    }
+    for ((heap, id), ranges) in group_release_batches(items) {
+        if let Some(backing) = dynamic_backing(heap, id)
+            && let Some(Some(host)) = backing.host.get()
+        {
+            host.release_batch(&ranges);
+        }
     }
 }
 
@@ -381,7 +643,7 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
+        heaps.retain(|h| h.object != at);
     }
 }
 
@@ -527,7 +789,9 @@ impl View {
     #[cfg(windows)]
     fn is_buffer(&self) -> bool {
         match self {
-            View::Constant(..) | View::Placed(..) => true,
+            View::Constant(..) => true,
+            View::Placed(true, resource, _) if resource[0] != 1 => false,
+            View::Placed(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
                 crate::resource::buffer_bytes(*r as This).is_some()
             }
@@ -562,8 +826,10 @@ struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
     /// Frame when each table entry was last created or looked up (for stale
-    /// unowned overflow entry reclamation in [`purge_stale_views`]).
-    last_used: Vec<u64>,
+    /// unowned overflow entry reclamation in [`purge_stale_views`]). Atomic so
+    /// concurrent [`view_at`] / [`Views::entry_of`] lookups need only a shared
+    /// read lock on [`VIEWS`].
+    last_used: Vec<std::sync::atomic::AtomicU64>,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -573,7 +839,11 @@ struct Views {
     shape_index: std::collections::BTreeMap<Shape, u32>,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+/// Read far more often than written: every slot a draw reads through a
+/// table is looked up here, on several recording threads at once in the
+/// world. Readers share it; only a view not seen before (a new table entry
+/// or shape), a released resource, or a stale-view purge takes it alone.
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     last_used: Vec::new(),
     index: std::collections::BTreeMap::new(),
@@ -582,6 +852,14 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
+
+fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -701,25 +979,34 @@ impl Views {
         Some(View::Placed(unordered, resource, desc))
     }
 
+    /// The record words of `view` as a table entry, if it has one (shared read
+    /// lock path; refreshes `last_used` via a relaxed atomic store).
+    fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
+        let &i = self.index.get(view)?;
+        self.last_used[i as usize]
+            .store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+        Some([i, self.list[i as usize].1])
+    }
+
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
         let now = crate::frame::current();
         let i = match self.index.get(&view) {
             Some(&i) => {
-                self.last_used[i as usize] = now;
+                *self.last_used[i as usize].get_mut() = now;
                 i
             }
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
-                        self.last_used[i as usize] = now;
+                        *self.last_used[i as usize].get_mut() = now;
                         i
                     }
                     None => {
                         self.list.push((view.clone(), 1));
-                        self.last_used.push(now);
+                        self.last_used.push(std::sync::atomic::AtomicU64::new(now));
                         self.list.len() as u32 - 1
                     }
                 };
@@ -749,8 +1036,11 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(shape) = views.shape(shape) {
+                    // Nearly every placed view has a shape seen before: probe
+                    // under a shared read lock before escalating to a write lock.
+                    let known = views_read().shape_index.get(&shape).copied();
+                    let shape = known.or_else(|| views_write().shape(shape));
+                    if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
@@ -759,7 +1049,11 @@ fn words_for(view: View) -> [u32; 2] {
             _ => {}
         }
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    // A view written before keeps its entry and generation under a shared read lock.
+    if let Some(words) = views_read().entry_of(&view) {
+        return words;
+    }
+    views_write().entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -773,7 +1067,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = views_read();
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -838,16 +1132,21 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
-static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static MADE_LATE: std::sync::Mutex<
+    Vec<(usize, Option<std::sync::Weak<crate::resource::HostTexture>>)>,
+> = std::sync::Mutex::new(Vec::new());
 
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
-pub(crate) fn texture_made(resource: usize) {
+pub(crate) fn texture_made(
+    resource: usize,
+    copy: Option<&std::sync::Arc<crate::resource::HostTexture>>,
+) {
     MADE_LATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+        .push((resource, copy.map(std::sync::Arc::downgrade)));
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -868,10 +1167,10 @@ fn wait_for(resource: usize, handle: u64) {
     if many {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
-    } else if !crate::resource::host_waits(resource as This) {
+    } else if let Some(copy) = crate::resource::made_copy(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
-        texture_made(resource);
+        texture_made(resource, Some(&copy));
     }
 }
 
@@ -881,35 +1180,64 @@ fn wait_for(resource: usize, handle: u64) {
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
+    if made.is_empty() {
+        return;
+    }
+    let heaps = shader_heap_snapshot();
+    for (resource, weak) in made {
+        let Some(handles) = WAITING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
-            // Only if the slot still holds a view of that texture: the
-            // title may have written it since (and a view of another
-            // texture without a host copy must go on waiting).
-            // (Looked up first: the handle is read only while its heap is
-            // there.)
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps
-                .iter()
-                .find(|&&(start, end, _)| (start..end).contains(&handle))
+            .remove(&resource)
+        else {
+            continue;
+        };
+        let (copy, dropped_copy) = match weak {
+            Some(w) => match w.upgrade() {
+                Some(c) => (Some(c), false),
+                None => (None, true),
+            },
+            None => (None, false),
+        };
+        let mut defer = Vec::new();
+        for handle in handles {
+            let Some((_, heap)) = heaps.iter().find(|(end, h)| handle >= h.start && handle < *end)
             else {
                 continue;
             };
-            // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is read-locked.
-            let heap = unsafe { &*(at as *const Heap) };
             let Some(index) = heap.index(handle) else {
                 continue;
             };
-            let same = match view(handle) {
-                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+            let current = view(handle);
+            let same = match &current {
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => *r == resource,
+                Some(v @ View::Placed(false, res, _)) if res[0] != 1 => {
+                    matches!(host::placed_texture(v), Some(View::Shader(r, _)) if r == resource)
+                }
                 _ => false,
             };
-            if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+            if same {
+                let wanted_first = match &current {
+                    Some(View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                    Some(View::Placed(false, _, desc)) => crate::resource::first_mip(desc),
+                    _ => 0,
+                };
+                if dropped_copy || copy.as_ref().is_some_and(|c| !c.mips_ready(wanted_first)) {
+                    defer.push(handle);
+                    continue;
+                }
+                if let Some(Some(host)) = heap.host.get() {
+                    host.mirror(index, handle, true);
+                }
+            }
+        }
+        if !defer.is_empty() {
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let slots = waiting.entry(resource).or_default();
+            for handle in defer {
+                if !slots.contains(&handle) {
+                    slots.push(handle);
+                }
             }
         }
     }
@@ -933,7 +1261,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -948,7 +1276,7 @@ pub(crate) fn forget(resource: usize) {
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].0 = View::Constant(0, 0);
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        views.last_used[i as usize] = 0;
+        *views.last_used[i as usize].get_mut() = 0;
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -966,7 +1294,7 @@ pub(crate) fn purge_stale_views() {
     // large (with inline encoding enabled, almost all `Constant`/`Placed`
     // views live in the record words, and a 10-frame timeout could nuke a
     // static heap descriptor that is only read once at mirror time).
-    let list_len = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).list.len();
+    let list_len = views_read().list.len();
     let purged = if list_len > 65_536 {
         purge_stale_views_at(crate::frame::current(), 600)
     } else {
@@ -987,14 +1315,14 @@ pub(crate) fn purge_stale_views() {
 }
 
 fn purge_stale_views_at(now_frame: u64, max_age: u64) -> usize {
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = views_write();
     let mut purged = 0usize;
     for i in 0..views.list.len() {
         let is_unowned = matches!(views.list[i].0, View::Constant(..) | View::Placed(..));
         if !is_unowned {
             continue;
         }
-        let used = views.last_used[i];
+        let used = *views.last_used[i].get_mut();
         if used == 0 || now_frame.saturating_sub(used) < max_age {
             continue;
         }
@@ -1006,7 +1334,7 @@ fn purge_stale_views_at(now_frame: u64, max_age: u64) -> usize {
         let generation = views.list[i].1;
         views.list[i].0 = View::Constant(0, 0);
         views.list[i].1 = ((generation + 1) & GENERATIONS).max(1);
-        views.last_used[i] = 0;
+        *views.last_used[i].get_mut() = 0;
         views.free.push(i as u32);
         purged += 1;
     }
@@ -1019,20 +1347,85 @@ fn purge_stale_views_at(now_frame: u64, max_age: u64) -> usize {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
             if *current == generation {
-                let out = view.clone();
-                views.last_used[i as usize] = crate::frame::current();
-                Some(out)
+                views.last_used[i as usize]
+                    .store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+                Some(view.clone())
             } else {
                 None
             }
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => VIEWS.lock().unwrap_or_else(|e| e.into_inner()).placed_of(i, generation),
+        PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// Fast liveness check for a previously mirrored `[VIEW_TAG, i, generation]`
+/// header without cloning the `View`. Inline `CONSTANT`/`PLACED` records
+/// never become stale (shapes are append-only), taking zero locks; table
+/// entries take only a shared read lock on [`VIEWS`] and refresh `last_used`
+/// via a relaxed atomic store so skipped bindless slots stay live across
+/// [`purge_stale_views`].
+#[cfg(windows)]
+#[inline]
+pub(crate) fn record_still_live([tag, i, generation]: [u32; 3]) -> bool {
+    if tag != VIEW_TAG {
+        return false;
+    }
+    match generation >> KIND_SHIFT {
+        0 => {
+            let views = views_read();
+            if views
+                .list
+                .get(i as usize)
+                .is_some_and(|(_, current)| *current == generation)
+            {
+                views.last_used[i as usize]
+                    .store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }
+        CONSTANT | PLACED => true,
+        _ => false,
+    }
+}
+
+/// Safely reads the `[VIEW_TAG, index, generation]` record header at `handle`
+/// via `ReadProcessMemory` so concurrent title unmap/remap cannot fault.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    let mut raw = [0u8; 12];
+    if !crate::host::read_into(handle as *const u8, &mut raw) {
+        return None;
+    }
+    let words = [
+        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+    ];
+    (words[0] == VIEW_TAG).then_some(words)
+}
+
+/// Fast read of the `[VIEW_TAG, index, generation]` record header at `handle`
+/// inside a descriptor heap slot already validated by the caller.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn record_at_direct(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: caller validated `handle` lies inside a live descriptor heap.
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    (words[0] == VIEW_TAG).then_some(words)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -1277,23 +1670,25 @@ pub(crate) extern "system" fn create_heap(
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
-        desc,
-        start,
-        memory,
-        #[cfg(windows)]
-        host: std::sync::OnceLock::new(),
-        #[cfg(windows)]
-        pending: Default::default(),
-        #[cfg(windows)]
-        written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
-            .flatten(),
+        backing: std::sync::Arc::new(HeapBacking {
+            desc,
+            start,
+            _memory: memory,
+            #[cfg(windows)]
+            host: std::sync::OnceLock::new(),
+            #[cfg(windows)]
+            pending: Default::default(),
+            #[cfg(windows)]
+            written: (placed && visible)
+                .then(|| crate::watch::track(start as usize, size as usize, true))
+                .flatten(),
+        }),
     });
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
+        heaps.push(RegisteredHeap { end: start + size, object: at, backing: heap.backing.clone() });
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -1347,6 +1742,26 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn shader_heap_snapshot_owns_memory_after_unregistering() {
+        let mut object = std::ptr::null();
+        assert_eq!(create(
+            HeapDesc { kind: VIEWS_KIND, count: 4, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+            &mut object,
+        ), S_OK);
+        let heap = heap(object);
+        let start = heap.start;
+        let (_, backing) = shader_heap_snapshot().into_iter()
+            .find(|(_, backing)| std::sync::Arc::ptr_eq(backing, &heap.backing)).unwrap();
+        assert_eq!(release(object), 0);
+        assert!(!has_shader_slot(start));
+        let mut record = [0xFF; 32];
+        assert!(crate::host::read_into(backing.start as *const u8, &mut record));
+        assert_eq!(record, [0; 32]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn raw_heap_sync_stops_before_dynamic_host_slots() {
         let start = 0x1000usize;
         let step = 32;
@@ -1371,6 +1786,35 @@ mod tests {
             ),
             5..5
         );
+    }
+
+    #[test]
+    fn group_release_batches_separates_heap_ids_and_preserves_ranges() {
+        // Same pointer address (`0x1000`) with two different `HostHeap::id`s
+        // (ABA recreation) must never merge into the same release batch.
+        let items = [
+            (0x1000usize, 1u64, 100u32, 8u32),
+            (0x1000, 2, 200, 4),
+            (0x1000, 1, 120, 16),
+            (0x2000, 3, 50, 2),
+        ];
+        let grouped = group_release_batches(&items);
+        assert_eq!(
+            grouped,
+            vec![
+                ((0x1000, 1), vec![(100, 8), (120, 16)]),
+                ((0x1000, 2), vec![(200, 4)]),
+                ((0x2000, 3), vec![(50, 2)]),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn release_dynamic_ignores_unregistered_or_foreign_id() {
+        // Unregistered heap pointer and mismatched id must be safe no-ops.
+        release_dynamic_batch(&[(0xdead_beef, 999, 0, 4)]);
+        release_dynamic_batch(&[(0xdead_beef, 999, 0, 4), (0xdead_beef, 1000, 4, 8)]);
     }
 
     #[cfg(windows)]
@@ -1524,8 +1968,8 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.lock().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.lock().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let entries = || views_read().list.iter().filter(|(v, _)| mine(v)).count();
+        let shapes = || views_read().shapes.iter().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -1610,19 +2054,74 @@ mod tests {
 
     #[test]
     fn purge_stale_views_reclaims_unowned_overflow_entries() {
-        let mut views = VIEWS.lock().unwrap();
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut views = views_write();
         // Insert an unowned overflow Constant entry (size = 4 MiB does not fit inline)
         // with a known frame timestamp, then purge it once old enough.
         let v = View::Constant(0x7_7770_0000, 1 << 22);
         let [i, generation] = views.entry(v.clone());
-        views.last_used[i as usize] = 100;
+        *views.last_used[i as usize].get_mut() = 100;
         drop(views);
 
         assert_eq!(view_at(i, generation), Some(v.clone()));
+        #[cfg(windows)]
+        assert!(record_still_live([VIEW_TAG, i, generation]));
         // Re-pin timestamp to 100 (`view_at` updated it to current frame).
-        VIEWS.lock().unwrap().last_used[i as usize] = 100;
+        views_read().last_used[i as usize].store(100, Relaxed);
         assert_eq!(purge_stale_views_at(120, 60), 0, "must not purge before max_age");
         assert!(purge_stale_views_at(170, 60) >= 1, "must purge aged overflow entry");
         assert_eq!(view_at(i, generation), None, "purged entry generation must invalidate old handle");
+        #[cfg(windows)]
+        assert!(!record_still_live([VIEW_TAG, i, generation]));
+    }
+
+    #[test]
+    fn views_rwlock_supports_concurrent_readers_and_atomic_last_used() {
+        use std::sync::Barrier;
+        use std::sync::atomic::Ordering::Relaxed;
+        let resource = 0x7788_0000usize;
+        let v = View::Shader(resource, None);
+        let [i, generation] = words_for(v.clone());
+        // Pin `last_used` to a sentinel value distinct from `frame::current()`.
+        views_read().last_used[i as usize].store(u64::MAX, Relaxed);
+        // Exercise concurrent shared readers updating atomic `last_used` in parallel
+        // (never hold a read guard across thread join, since Windows SRWLock blocks
+        // new readers behind any concurrent writer in another parallel unit test).
+        let start = Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let expected = v.clone();
+                let start = &start;
+                s.spawn(move || {
+                    start.wait();
+                    for _ in 0..256 {
+                        assert_eq!(view_at(i, generation), Some(expected.clone()));
+                        assert_eq!(words_for(expected.clone()), [i, generation]);
+                    }
+                });
+            }
+        });
+        assert_ne!(
+            views_read().last_used[i as usize].load(Relaxed),
+            u64::MAX,
+            "concurrent view_at readers must update atomic last_used under read lock"
+        );
+        #[cfg(windows)]
+        {
+            // `record_still_live` must also refresh `last_used` under a shared read
+            // lock so `KLBF_HEAP_SKIP=1` never lets `purge_stale_views` reclaim an
+            // actively skipped bindless overflow entry.
+            views_read().last_used[i as usize].store(u64::MAX, Relaxed);
+            assert!(record_still_live([VIEW_TAG, i, generation]));
+            assert_ne!(
+                views_read().last_used[i as usize].load(Relaxed),
+                u64::MAX,
+                "record_still_live must refresh atomic last_used for live table entries"
+            );
+        }
+        forget(resource);
+        assert_eq!(view_at(i, generation), None);
+        #[cfg(windows)]
+        assert!(!record_still_live([VIEW_TAG, i, generation]));
     }
 }

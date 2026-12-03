@@ -78,5 +78,6 @@ Thumbs.db
 .DS_Store
 /_ref_cgbj/
 /.agents/
+/docs/_ref_arc_docs/
 /D3D12/
 /xess/

@@ -339,6 +339,21 @@ impl Module {
         self.eval_u32(v).map(|x| x as i32)
     }
 
+    /// Evaluates `v` assuming condition `on` is true (peeling `select on, t, _`).
+    pub fn known_i32_when(&self, mut v: V, on: V) -> Option<i32> {
+        for _ in 0..4 {
+            if let V::Inst(i) = v
+                && let Op::Select(cond, t, _) = self.insts[i as usize].op
+                && cond == on
+            {
+                v = t;
+                continue;
+            }
+            break;
+        }
+        self.known_i32(v)
+    }
+
     fn eval_u32_depth(&self, v: V, depth: u8) -> Option<u32> {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
@@ -587,6 +602,10 @@ impl Module {
     pub fn store(&mut self, block: usize, ptr: V, value: V) {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
+    }
+
+    pub(crate) fn last_inst(&self, block: usize) -> Option<u32> {
+        self.blocks[block].body.last().copied()
     }
     pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);

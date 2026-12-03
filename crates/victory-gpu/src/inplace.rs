@@ -468,6 +468,20 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// Whether any mapped physical view overlaps `[at, at + len)`.
+pub(crate) fn overlaps_view(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len).filter(|&end| end > at) else {
+        return false;
+    };
+    let map = &views().views;
+    if let Some((&base, &(bytes, ..))) = map.range(..=at).next_back()
+        && base.saturating_add(bytes) > at
+    {
+        return true;
+    }
+    map.range(at..end).next().is_some()
+}
+
 /// Whether `[at, at + len)` is private memory, all committed and
 /// read-write: what [`From::Part`] takes. One question to Windows (it
 /// walks the page tables to the end of the pages that share the first
@@ -1093,6 +1107,61 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// (`host::sweep`): with [`probe_level`], the probe at the first call, the
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
+/// One-shot startup probe for `VICTORY_INPLACE_PROBE=1`: checks whether
+/// `ID3D12Device3::OpenExistingHeapFromAddress` succeeds on a committed
+/// `MEM_PRIVATE` 64 KiB page allocation and immediately closes the test heap.
+pub(crate) fn startup_private_heap_probe(
+    device: &ID3D12Device,
+) -> Result<(), windows::core::Error> {
+    // SAFETY: allocates a private 64 KiB page range owned solely by this probe
+    // and frees it after dropping any opened D3D12 heap.
+    unsafe {
+        let page = mem::VirtualAlloc(
+            std::ptr::null(),
+            K64,
+            mem::MEM_RESERVE | mem::MEM_COMMIT,
+            mem::PAGE_READWRITE,
+        );
+        if page.is_null() {
+            let err = windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_OUTOFMEMORY,
+            );
+            tracing::info!(
+                hresult = format_args!("{:#010x}", err.code().0 as u32),
+                error = %err,
+                "VICTORY_INPLACE_PROBE=1: OpenExistingHeapFromAddress(MEM_PRIVATE) err"
+            );
+            return Err(err);
+        }
+        let opened = open(device, From::Region(page as usize));
+        let result = match &opened {
+            Ok(heap) => {
+                let desc = heap.GetDesc();
+                tracing::info!(
+                    size_kib = desc.SizeInBytes >> 10,
+                    heap_type = desc.Properties.Type.0,
+                    cpu_page = desc.Properties.CPUPageProperty.0,
+                    pool = desc.Properties.MemoryPoolPreference.0,
+                    flags = format_args!("{:#x}", desc.Flags.0),
+                    "VICTORY_INPLACE_PROBE=1: OpenExistingHeapFromAddress(MEM_PRIVATE) ok (HRESULT=0x00000000)"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                tracing::info!(
+                    hresult = format_args!("{:#010x}", e.code().0 as u32),
+                    error = %e,
+                    "VICTORY_INPLACE_PROBE=1: OpenExistingHeapFromAddress(MEM_PRIVATE) err"
+                );
+                Err(e.clone())
+            }
+        };
+        drop(opened);
+        mem::VirtualFree(page, 0, mem::MEM_RELEASE);
+        result
+    }
+}
+
 pub(crate) fn tick() {
     if level() > 0 {
         say();
@@ -1293,8 +1362,21 @@ mod tests {
             assert!(text.contains("census,   private, committed whole (a part can be opened): 1 of"), "{text}");
             assert!(text.contains("census,   view memory, scattered pages: 1 of"), "{text}");
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
-            views_gone(view as usize, 3 * K64);
-            mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+                views_gone(view as usize, 3 * K64);
+                mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+            }
         }
-    }
+
+        #[test]
+        fn warp_startup_private_heap_probe_opens_and_closes_cleanly() {
+            let _guard = crate::agility::WARP_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(device) = warp() else { return };
+            if device.cast::<ID3D12Device3>().is_err() {
+                return;
+            }
+            startup_private_heap_probe(&device)
+                .expect("WARP should support OpenExistingHeapFromAddress");
+        }
 }

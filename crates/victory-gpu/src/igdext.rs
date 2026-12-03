@@ -14,7 +14,7 @@
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -620,15 +620,18 @@ pub(crate) fn breadcrumbs_mode() -> BreadcrumbsMode {
     })
 }
 
-pub(crate) fn breadcrumbs_requested() -> bool {
-    if !igdext_enabled() {
+pub(crate) fn breadcrumbs_requested_for(igdext_on: bool, mode: BreadcrumbsMode) -> bool {
+    if !igdext_on {
         return false;
     }
-    match breadcrumbs_mode() {
-        BreadcrumbsMode::Off => false,
-        BreadcrumbsMode::Auto => crate::host::dred_on(),
+    match mode {
+        BreadcrumbsMode::Off | BreadcrumbsMode::Auto => false,
         BreadcrumbsMode::On | BreadcrumbsMode::Verbose => true,
     }
+}
+
+pub(crate) fn breadcrumbs_requested() -> bool {
+    breadcrumbs_requested_for(igdext_enabled(), breadcrumbs_mode())
 }
 
 pub(crate) fn breadcrumbs_verbose() -> bool {
@@ -896,10 +899,16 @@ const MODE_CUSTOM_L0_WC: u8 = 2;
 const MODE_CUSTOM_L1_WC: u8 = 3;
 const MODE_DISABLED: u8 = 255;
 
+struct RawExtCtx(*mut IntcExtensionContext);
+
+// SAFETY: `IntelExtContext::ctx` wraps `RawExtCtx` in a `Mutex`, serializing all
+// `igdext64.dll` calls and final `DestroyDeviceExtensionContext` across threads.
+unsafe impl Send for RawExtCtx {}
+
 /// Active Intel D3D12 Device Extension Context attached to a `Host` device.
 pub(crate) struct IntelExtContext {
     lib: &'static IntelExtensionsLib,
-    ctx: *mut IntcExtensionContext,
+    ctx: Mutex<RawExtCtx>,
     /// True only when `QueryCpuVisibleVidmem` reports `total >= 1 GiB` (ReBAR active).
     rebar_ready: bool,
     xe_cores: u32,
@@ -912,20 +921,18 @@ pub(crate) struct IntelExtContext {
     async_compute_supported: bool,
     breadcrumbs_enabled: bool,
     version: IntcExtensionVersion,
-    alloc_mode: AtomicU8,
+    /// Write-once probed CPU-Visible VRAM allocation mode (`OnceLock` prevents
+    /// concurrent first-probe races and stops transient OOM from clobbering a live mode).
+    alloc_mode: OnceLock<u8>,
 }
-
-// SAFETY: Intel extension context is bound to the free-threaded `ID3D12Device` and
-// destroyed once on `Host` drop.
-unsafe impl Send for IntelExtContext {}
-unsafe impl Sync for IntelExtContext {}
 
 impl Drop for IntelExtContext {
     fn drop(&mut self) {
-        if !self.ctx.is_null() {
-            // SAFETY: valid context created by `CreateDeviceExtensionContext*`.
-            let _ = unsafe { (self.lib.destroy_context)(&mut self.ctx) };
-            self.ctx = std::ptr::null_mut();
+        let raw = self.ctx.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !raw.0.is_null() {
+            // SAFETY: exclusive `&mut self` on drop; valid context from `CreateDeviceExtensionContext*`.
+            let _ = unsafe { (self.lib.destroy_context)(&mut raw.0) };
+            raw.0 = std::ptr::null_mut();
         }
     }
 }
@@ -1111,9 +1118,13 @@ impl IntelExtContext {
             "Intel D3D12 extension context initialized"
         );
 
+        let alloc_mode = OnceLock::new();
+        if !rebar_ready {
+            let _ = alloc_mode.set(MODE_DISABLED);
+        }
         Some(IntelExtContext {
             lib,
-            ctx,
+            ctx: Mutex::new(RawExtCtx(ctx)),
             rebar_ready,
             xe_cores,
             gmd_id,
@@ -1123,12 +1134,16 @@ impl IntelExtContext {
             async_compute_supported,
             breadcrumbs_enabled,
             version: chosen,
-            alloc_mode: AtomicU8::new(if rebar_ready { MODE_UNPROBED } else { MODE_DISABLED }),
+            alloc_mode,
         })
     }
 
+    fn alloc_mode_value(&self) -> u8 {
+        self.alloc_mode.get().copied().unwrap_or(MODE_UNPROBED)
+    }
+
     pub(crate) fn rebar_ready(&self) -> bool {
-        self.rebar_ready && self.alloc_mode.load(Ordering::Relaxed) != MODE_DISABLED
+        self.rebar_ready && self.alloc_mode_value() != MODE_DISABLED
     }
 
     pub(crate) fn supports_cached_blob(&self) -> bool {
@@ -1181,14 +1196,22 @@ impl IntelExtContext {
             command_throttle_policy: policy as u32,
         };
         let mut raw_queue: *mut c_void = std::ptr::null_mut();
-        // SAFETY: live extension context, valid queue descriptor, and `ID3D12CommandQueue::IID`.
-        let hr = unsafe {
-            create_fn(
-                self.ctx,
-                &ext_desc,
-                &ID3D12CommandQueue::IID,
-                &mut raw_queue,
-            )
+        let hr = {
+            let guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0.is_null() {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_FAIL,
+                ));
+            }
+            // SAFETY: serialized live extension context, valid queue descriptor, and `ID3D12CommandQueue::IID`.
+            unsafe {
+                create_fn(
+                    guard.0,
+                    &ext_desc,
+                    &ID3D12CommandQueue::IID,
+                    &mut raw_queue,
+                )
+            }
         };
         if hr.is_err() || raw_queue.is_null() {
             return Err(windows::core::Error::from_hresult(hr));
@@ -1210,8 +1233,16 @@ impl IntelExtContext {
             ));
         };
         let mut raw_blob: *mut c_void = std::ptr::null_mut();
-        // SAFETY: live extension context and live PSO; output COM `ID3DBlob` is released on drop.
-        let hr = unsafe { get_blob(self.ctx, pso.as_raw(), &mut raw_blob, flags) };
+        let hr = {
+            let guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0.is_null() {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_FAIL,
+                ));
+            }
+            // SAFETY: serialized live extension context and live PSO; output COM `ID3DBlob` is released on drop.
+            unsafe { get_blob(guard.0, pso.as_raw(), &mut raw_blob, flags) }
+        };
         if hr.is_err() || raw_blob.is_null() {
             return Err(windows::core::Error::from_hresult(hr));
         }
@@ -1251,10 +1282,14 @@ impl IntelExtContext {
         stack[..copy_len].copy_from_slice(&src[..copy_len]);
         stack[copy_len] = 0;
         let event_type = event_kind | INTC_EVENT_MARKER_STRING;
-        // SAFETY: open command list, valid NUL-terminated UTF-8 marker string.
+        let guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.is_null() {
+            return;
+        }
+        // SAFETY: serialized context, open command list, valid NUL-terminated UTF-8 marker string.
         unsafe {
             set_marker(
-                self.ctx,
+                guard.0,
                 list.as_raw(),
                 event_type,
                 stack.as_ptr().cast(),
@@ -1394,14 +1429,22 @@ impl IntelExtContext {
         Some(summary)
     }
 
-    /// Queries `(total_bytes, free_bytes)` of CPU-Visible local VRAM from `igdext64.dll`.
-    pub(crate) fn query_cpu_visible_vidmem(&self) -> (u64, u64) {
+    fn query_cpu_visible_vidmem_locked(&self, ctx: *mut IntcExtensionContext) -> (u64, u64) {
         let (mut total, mut free) = (0u64, 0u64);
-        if let Some(query) = self.lib.query_cpu_visible_vidmem {
-            // SAFETY: live context.
-            unsafe { query(self.ctx, &mut total, &mut free) };
+        if !ctx.is_null()
+            && let Some(query) = self.lib.query_cpu_visible_vidmem
+        {
+            // SAFETY: caller holds `self.ctx` mutex and `ctx` is non-null.
+            unsafe { query(ctx, &mut total, &mut free) };
         }
         (total, free)
+    }
+
+    /// Queries `(total_bytes, free_bytes)` of CPU-Visible local VRAM from `igdext64.dll`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn query_cpu_visible_vidmem(&self) -> (u64, u64) {
+        let guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        self.query_cpu_visible_vidmem_locked(guard.0)
     }
 
     /// Creates a write-only buffer in CPU-Visible VRAM via `_INTC_D3D12_CreateCommittedResource1`
@@ -1418,12 +1461,10 @@ impl IntelExtContext {
             return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
         }
         let aligned = size.max(512).next_multiple_of(512);
-        let (_, free_before) = self.query_cpu_visible_vidmem();
-        if free_before < aligned.saturating_add(MIN_REBAR_FREE_HEADROOM) {
-            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY));
-        }
 
-        let try_mode = |mode: u8| -> windows::core::Result<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
+        let try_mode = |ctx: *mut IntcExtensionContext,
+                        mode: u8|
+         -> windows::core::Result<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
             let (heap_props, initial_state, flags) = match mode {
                 MODE_UPLOAD => {
                     if allow_uav {
@@ -1495,10 +1536,10 @@ impl IntelExtContext {
                 resource_flag_cpu_visible_video_memory: 1,
             };
             let mut raw_res: *mut c_void = std::ptr::null_mut();
-            // SAFETY: valid Intel extension context, descriptors, and `ID3D12Resource::IID`.
+            // SAFETY: caller holds `self.ctx` mutex; valid descriptors and `ID3D12Resource::IID`.
             let hr = unsafe {
                 create_fn(
-                    self.ctx,
+                    ctx,
                     &heap_props,
                     D3D12_HEAP_FLAG_NONE,
                     &ext_desc,
@@ -1516,29 +1557,46 @@ impl IntelExtContext {
             Ok((resource, initial_state))
         };
 
-        let cached = self.alloc_mode.load(Ordering::Relaxed);
-        if cached != MODE_UNPROBED && cached != MODE_DISABLED {
-            if !allow_uav || cached != MODE_UPLOAD {
-                return try_mode(cached);
-            }
-            // UAV requested while cached mode is UPLOAD: try CUSTOM_L0_WC / CUSTOM_L1_WC directly.
-            return try_mode(MODE_CUSTOM_L0_WC).or_else(|_| try_mode(MODE_CUSTOM_L1_WC));
+        // Serialize context FFI and first-time mode probing under `self.ctx` so
+        // concurrent threads can never race on `igdext64` or clobber `alloc_mode`.
+        let guard = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.is_null() {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+        }
+        let (_, free_before) = self.query_cpu_visible_vidmem_locked(guard.0);
+        if free_before < aligned.saturating_add(MIN_REBAR_FREE_HEADROOM) {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY));
         }
 
-        // First-time probe: prefer `UPLOAD` (for non-UAV write-only streams), else `CUSTOM` WC L0/L1.
+        if let Some(&cached) = self.alloc_mode.get() {
+            if cached == MODE_DISABLED {
+                return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+            }
+            if !allow_uav || cached != MODE_UPLOAD {
+                return try_mode(guard.0, cached);
+            }
+            // UAV requested while cached mode is UPLOAD: try CUSTOM_L0_WC / CUSTOM_L1_WC directly.
+            return try_mode(guard.0, MODE_CUSTOM_L0_WC)
+                .or_else(|_| try_mode(guard.0, MODE_CUSTOM_L1_WC));
+        }
+
+        // First-time probe (serialized under `self.ctx`): prefer `UPLOAD` for non-UAV
+        // write-only streams, else `CUSTOM` WC L0/L1.
         let order: &[u8] = if allow_uav {
             &[MODE_CUSTOM_L0_WC, MODE_CUSTOM_L1_WC]
         } else {
             &[MODE_UPLOAD, MODE_CUSTOM_L0_WC, MODE_CUSTOM_L1_WC]
         };
         let mut last_err = windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+        let mut saw_oom = false;
         for &mode in order {
-            match try_mode(mode) {
+            match try_mode(guard.0, mode) {
                 Ok(made) => {
                     if !allow_uav {
-                        self.alloc_mode.store(mode, Ordering::Relaxed);
+                        let _ = self.alloc_mode.set(mode);
                     }
-                    let (_, free_after) = self.query_cpu_visible_vidmem();
+                    let (_, free_after) = self.query_cpu_visible_vidmem_locked(guard.0);
+                    drop(guard);
                     tracing::info!(
                         mode,
                         size = aligned,
@@ -1549,13 +1607,16 @@ impl IntelExtContext {
                     return Ok(made);
                 }
                 Err(e) => {
+                    saw_oom |= e.code() == windows::Win32::Foundation::E_OUTOFMEMORY;
                     tracing::debug!(mode, error = %e, "Intel CPU-Visible VRAM candidate mode declined");
                     last_err = e;
                 }
             }
         }
-        if !allow_uav {
-            self.alloc_mode.store(MODE_DISABLED, Ordering::Relaxed);
+        // Only lock in `MODE_DISABLED` on permanent driver refusal, never transient OOM.
+        if !allow_uav && !saw_oom {
+            let _ = self.alloc_mode.set(MODE_DISABLED);
+            drop(guard);
             tracing::info!(error = %last_err, "Intel CPU-Visible VRAM unavailable; falling back to UPLOAD+DEFAULT");
         }
         Err(last_err)
@@ -1697,9 +1758,22 @@ mod tests {
 
     #[test]
     fn igdext_loader_and_cpu_visible_vram_probe_on_agility_sdk_device() {
-        let _guard = crate::agility::WARP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        const ISOLATED: &str = "VICTORY_TEST_IGDEXT_VRAM";
+        if std::env::var_os(ISOLATED).is_none() {
+            // DXGI reports process-wide usage; concurrent GPU tests can free memory between queries.
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "igdext::tests::igdext_loader_and_cpu_visible_vram_probe_on_agility_sdk_device"])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&result.stderr),
+            );
+            return;
+        }
         let Ok(created) = crate::agility::create_device(None, false, false, false) else {
             return;
         };
@@ -1787,7 +1861,7 @@ mod tests {
         let nonlocal_delta = nonlocal_after.saturating_sub(nonlocal_before);
         eprintln!(
             "[igdext test] alloc_mode={} size={} MiB cpu_vis_free={}->{} MiB dxgi_local=+{} MiB dxgi_nonlocal=+{} MiB",
-            ctx.alloc_mode.load(Ordering::Relaxed),
+            ctx.alloc_mode_value(),
             SIZE >> 20,
             free_before >> 20,
             free_after >> 20,
@@ -2054,5 +2128,89 @@ mod tests {
             ctx.async_compute_supported,
             blob.len(),
         );
+    }
+
+    #[test]
+    fn intel_ext_context_is_send_sync_and_concurrent_calls_serialize_safely() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<IntelExtContext>();
+
+        // Verify `OnceLock` mode write-once invariant under contention.
+        let mode: std::sync::Arc<OnceLock<u8>> = std::sync::Arc::new(OnceLock::new());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..4u8 {
+            let m = mode.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _ = m.set(if tid == 0 { MODE_UPLOAD } else { MODE_DISABLED });
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let chosen = *mode.get().unwrap();
+        assert!(chosen == MODE_UPLOAD || chosen == MODE_DISABLED);
+        // Subsequent writes can never clobber the locked-in mode.
+        assert!(mode.set(MODE_CUSTOM_L0_WC).is_err());
+        assert_eq!(mode.get().copied(), Some(chosen));
+
+        // On live Intel Arc hardware, concurrently exercise `query_cpu_visible_vidmem`
+        // across 4 threads to verify `Mutex<RawExtCtx>` serialization without deadlock/crash.
+        let _guard = crate::agility::WARP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(created) = crate::agility::create_device(None, false, false, false) else {
+            return;
+        };
+        let desc = unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+                return;
+            };
+            let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter3>(created.device.GetAdapterLuid()) else {
+                return;
+            };
+            let Ok(d) = adapter.GetDesc1() else {
+                return;
+            };
+            d
+        };
+        if desc.VendorId != INTEL_VENDOR_ID {
+            return;
+        }
+        let Some(ctx) = IntelExtContext::new(&created.device, desc.VendorId) else {
+            return;
+        };
+        let ctx = std::sync::Arc::new(ctx);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let c = ctx.clone();
+            let b = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..16 {
+                    let (total, free) = c.query_cpu_visible_vidmem();
+                    assert!(free <= total || total == 0);
+                }
+            }));
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn breadcrumbs_requested_for_disables_auto_and_respects_explicit_modes() {
+        assert!(!breadcrumbs_requested_for(true, BreadcrumbsMode::Off));
+        assert!(!breadcrumbs_requested_for(true, BreadcrumbsMode::Auto));
+        assert!(breadcrumbs_requested_for(true, BreadcrumbsMode::On));
+        assert!(breadcrumbs_requested_for(true, BreadcrumbsMode::Verbose));
+
+        assert!(!breadcrumbs_requested_for(false, BreadcrumbsMode::Off));
+        assert!(!breadcrumbs_requested_for(false, BreadcrumbsMode::Auto));
+        assert!(!breadcrumbs_requested_for(false, BreadcrumbsMode::On));
+        assert!(!breadcrumbs_requested_for(false, BreadcrumbsMode::Verbose));
     }
 }

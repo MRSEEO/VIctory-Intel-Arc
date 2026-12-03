@@ -43,6 +43,52 @@ pub(crate) fn compact_enabled() -> bool {
     })
 }
 
+/// (`KLBF_TREE_FIX=1`, opt-in default `0`: `2^27` off, `2^30` on) Per-host-list
+/// indirect work budget as a power of two. Raises the cap from `2^27` to `2^30`
+/// so dense instanced vegetation lists do not exhaust the list budget and drop
+/// valid foliage records while still guarding against GPU hangs (< 2s TDR).
+pub(crate) fn budget_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| budget_shift_for(std::env::var_os("KLBF_TREE_FIX").as_deref()))
+}
+
+fn budget_shift_for(switch: Option<&std::ffi::OsStr>) -> u32 {
+    if switch.is_some_and(|v| v == "1") {
+        30
+    } else {
+        27
+    }
+}
+
+/// Maximum size (bytes) of a single per-list compaction scratch buffer kept
+/// across `HostList::reset`; spike allocations above this cap are retired back
+/// through `host::retire` -> `reaper` so idle command lists do not pin VRAM on
+/// 8 GB GPUs.
+const MAX_KEPT_SCRATCH_BYTES: u64 = 4 << 20;
+/// Maximum number of `batch_args`/`batch_counts` chunks (`144 KiB` each) kept
+/// across `HostList::reset`.
+const MAX_KEPT_BATCH_CHUNKS: usize = 2;
+
+fn next_scratch_alloc(prev: u64, size: u64, min_alloc: u64) -> u64 {
+    let needed = size.max(min_alloc);
+    prev.saturating_mul(2)
+        .max(needed)
+        .next_multiple_of(min_alloc)
+}
+
+static SCRATCH_LIVE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SCRATCH_PEAK_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn compaction_scratch_live_bytes() -> u64 {
+    SCRATCH_LIVE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn compaction_scratch_peak_bytes() -> u64 {
+    SCRATCH_PEAK_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Device-local scratch buffers owned per [`HostList`] for indirect draw/dispatch
 /// stream compaction and batched single-record argument clamping.
 #[derive(Default)]
@@ -55,6 +101,19 @@ pub(crate) struct CompactionScratch {
     batch_args: Vec<ID3D12Resource>,
     batch_counts: Vec<ID3D12Resource>,
     batch_used: u32,
+    tracked_bytes: u64,
+}
+
+impl Drop for CompactionScratch {
+    fn drop(&mut self) {
+        if self.tracked_bytes > 0 {
+            SCRATCH_LIVE_BYTES.fetch_sub(
+                self.tracked_bytes,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.tracked_bytes = 0;
+        }
+    }
 }
 
 /// Output of a compaction or batch pass handed to `ExecuteIndirect`.
@@ -67,116 +126,112 @@ pub(crate) struct Compacted {
     pub(crate) managed: bool,
 }
 
-pub(crate) struct LargeStage {
-    stage_args: ID3D12Resource,
-    stage_before: D3D12_RESOURCE_STATES,
-    rec_costs: ID3D12Resource,
-    costs_before: D3D12_RESOURCE_STATES,
-    group_meta: ID3D12Resource,
-    meta_before: D3D12_RESOURCE_STATES,
+type ScratchBuffer = (ID3D12Resource, u64, D3D12_RESOURCE_STATES);
+
+struct CompactBuffers {
+    args: ScratchBuffer,
+    counts: (ID3D12Resource, D3D12_RESOURCE_STATES),
+}
+
+struct LargeStage {
+    stage_args: ScratchBuffer,
+    rec_costs: ScratchBuffer,
+    group_meta: ScratchBuffer,
 }
 
 impl CompactionScratch {
-    fn ensure_buf(
-        slot: &mut Option<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)>,
-        list: &HostList,
-        size: u64,
-        min_alloc: u64,
-        next_state: D3D12_RESOURCE_STATES,
-        label: &str,
-    ) -> Option<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
-        let needed = size.max(min_alloc);
-        if let Some((buf, cap, state)) = slot.as_mut()
-            && *cap >= needed
+    fn spares() -> &'static std::sync::Mutex<Vec<Self>> {
+        static SPARES: std::sync::Mutex<Vec<CompactionScratch>> = std::sync::Mutex::new(Vec::new());
+        &SPARES
+    }
+
+    fn take_landed_matching(&mut self, prefer: impl Fn(&CompactionScratch) -> bool) {
+        if self.tracked_bytes != 0 {
+            return;
+        }
+        let mut spares = Self::spares().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = spares.iter().rposition(&prefer) {
+            *self = spares.swap_remove(pos);
+        } else if let Some(spare) = spares.pop() {
+            *self = spare;
+        }
+    }
+
+    fn take_landed_for_compact(&mut self) {
+        self.take_landed_matching(|s| s.args.is_some());
+    }
+
+    fn take_landed_for_batch(&mut self) {
+        self.take_landed_matching(|s| !s.batch_args.is_empty());
+    }
+
+    pub(crate) fn recycle_landed(&mut self) {
+        if self.tracked_bytes == 0 || self.stage_args.is_some() {
+            return;
+        }
+        self.reset();
+        let mut spares = Self::spares().lock().unwrap_or_else(|e| e.into_inner());
+        if spares.len() < 128
+            && spares.iter().map(|s| s.tracked_bytes).sum::<u64>() + self.tracked_bytes <= 16 << 20
         {
-            let before = std::mem::replace(state, next_state);
-            return Some((buf.clone(), before));
+            spares.push(std::mem::take(self));
+        }
+    }
+
+    fn ensure_buf(slot: &Option<ScratchBuffer>, size: u64, min_alloc: u64) -> Option<ScratchBuffer> {
+        let needed = size.max(min_alloc);
+        if let Some(buf) = slot
+            && buf.1 >= needed
+        {
+            return Some(buf.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap, _)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(min_alloc);
-        let buf = host()?.uav_buffer(alloc)?;
-        if let Some((old_buf, _, _old_state)) =
-            slot.replace((buf.clone(), alloc, next_state))
-        {
-            // `old_buf` is retired once this list finishes and never reused;
-            // no parasitic transition to `COMMON` is needed.
-            list.keep(&old_buf);
-        }
-        let _ = label;
-        Some((buf, D3D12_RESOURCE_STATE_COMMON))
+        let alloc = next_scratch_alloc(prev, size, min_alloc);
+        Some((host()?.uav_buffer(alloc)?, alloc, D3D12_RESOURCE_STATE_COMMON))
     }
 
-    pub(crate) fn prepare_compact(
-        &mut self,
-        list: &HostList,
-        args_bytes: u64,
-    ) -> Option<(
-        ID3D12Resource,
-        D3D12_RESOURCE_STATES,
-        ID3D12Resource,
-        D3D12_RESOURCE_STATES,
-    )> {
-        let (args, args_before) = Self::ensure_buf(
-            &mut self.args,
-            list,
-            args_bytes,
-            64 << 10,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            "compaction args",
-        )?;
-        let (counts, counts_before) = if let Some((buf, state)) = self.counts.as_mut() {
-            let before = std::mem::replace(state, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            (buf.clone(), before)
-        } else {
-            let buf = host()?.uav_buffer(512)?;
-            self.counts = Some((buf.clone(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
-            (buf, D3D12_RESOURCE_STATE_COMMON)
+    fn prepare_compact(&self, args_bytes: u64) -> Option<CompactBuffers> {
+        let args = Self::ensure_buf(&self.args, args_bytes, 64 << 10)?;
+        let counts = match &self.counts {
+            Some(counts) => counts.clone(),
+            None => (host()?.uav_buffer(512)?, D3D12_RESOURCE_STATE_COMMON),
         };
-        Some((args, args_before, counts, counts_before))
+        Some(CompactBuffers { args, counts })
     }
 
-    pub(crate) fn prepare_large_stage(
-        &mut self,
-        list: &HostList,
-        args_bytes: u64,
-        records: u32,
-    ) -> Option<LargeStage> {
+    fn prepare_large_stage(&self, args_bytes: u64, records: u32) -> Option<LargeStage> {
         let groups = records.div_ceil(256);
-        let (stage_args, stage_before) = Self::ensure_buf(
-            &mut self.stage_args,
-            list,
-            args_bytes,
-            64 << 10,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            "compaction stage args",
-        )?;
-        let (rec_costs, costs_before) = Self::ensure_buf(
-            &mut self.rec_costs,
-            list,
-            u64::from(records) * 4,
-            16 << 10,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            "compaction rec costs",
-        )?;
-        let (group_meta, meta_before) = Self::ensure_buf(
-            &mut self.group_meta,
-            list,
-            u64::from(groups) * 16,
-            4 << 10,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            "compaction group meta",
-        )?;
         Some(LargeStage {
-            stage_args,
-            stage_before,
-            rec_costs,
-            costs_before,
-            group_meta,
-            meta_before,
+            stage_args: Self::ensure_buf(&self.stage_args, args_bytes, 64 << 10)?,
+            rec_costs: Self::ensure_buf(&self.rec_costs, u64::from(records) * 4, 16 << 10)?,
+            group_meta: Self::ensure_buf(&self.group_meta, u64::from(groups) * 16, 4 << 10)?,
         })
+    }
+
+    fn commit_buf(
+        slot: &mut Option<ScratchBuffer>,
+        list: &HostList,
+        (buf, capacity, _): ScratchBuffer,
+        state: D3D12_RESOURCE_STATES,
+    ) {
+        if let Some((old, old_capacity, _)) = slot.replace((buf, capacity, state))
+            && old_capacity != capacity
+        {
+            list.keep(&old);
+        }
+    }
+
+    fn commit_compact(&mut self, list: &HostList, buffers: CompactBuffers, stage: Option<LargeStage>) {
+        let indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        Self::commit_buf(&mut self.args, list, buffers.args, indirect);
+        self.counts = Some((buffers.counts.0, indirect));
+        if let Some(stage) = stage {
+            let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            Self::commit_buf(&mut self.stage_args, list, stage.stage_args, uav);
+            Self::commit_buf(&mut self.rec_costs, list, stage.rec_costs, uav);
+            Self::commit_buf(&mut self.group_meta, list, stage.group_meta, uav);
+        }
+        self.update_scratch_accounting();
     }
 
     pub(crate) fn batch_place(
@@ -188,13 +243,13 @@ impl CompactionScratch {
         u32,
         D3D12_RESOURCE_STATES,
     )> {
-        use batch::{BATCHES, JOBS, SLOT};
+        use batch::{BATCHES, COUNT_SLOT, JOBS, SLOT};
         let chunk = (self.batch_used / BATCHES) as usize;
         let idx = self.batch_used % BATCHES;
         if chunk == self.batch_args.len() {
             let h = host()?;
             let args = h.uav_buffer(u64::from(BATCHES * JOBS * SLOT))?;
-            let counts = h.uav_buffer(u64::from(BATCHES * JOBS * 4))?;
+            let counts = h.uav_buffer(u64::from(BATCHES * JOBS * COUNT_SLOT))?;
             self.batch_args.push(args);
             self.batch_counts.push(counts);
         }
@@ -204,13 +259,15 @@ impl CompactionScratch {
         } else {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
         };
-        Some((
+        let out = Some((
             self.batch_args[chunk].clone(),
             idx * JOBS * SLOT,
             self.batch_counts[chunk].clone(),
-            idx * JOBS * 4,
+            idx * JOBS * COUNT_SLOT,
             before,
-        ))
+        ));
+        self.update_scratch_accounting();
+        out
     }
 
     /// Finalizes per-list scratch buffer state tracking before closing the
@@ -233,18 +290,77 @@ impl CompactionScratch {
     }
 
     /// Resets per-recording tracking on [`HostList::reset`] while keeping
-    /// device-local buffers allocated for zero-allocation reuse.
+    /// steady-state device-local buffers allocated for zero-allocation reuse,
+    /// and retiring oversized spike scratch / extra batch chunks back through
+    /// `host::retire` -> `reaper` so 8 GB VRAM is not hoarded by idle lists.
     /// Read-only `INDIRECT_ARGUMENT` buffers decayed to `COMMON` at
     /// `ExecuteCommandLists` end; write-only `UNORDERED_ACCESS` large-stage
     /// buffers preserve their `UNORDERED_ACCESS` state across submissions.
     pub(crate) fn reset(&mut self) {
+        fn trim_slot(
+            slot: &mut Option<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)>,
+            max_bytes: u64,
+        ) {
+            if slot.as_ref().is_some_and(|(_, cap, _)| *cap > max_bytes)
+                && let Some((buf, _, _)) = slot.take()
+            {
+                crate::host::retire(buf);
+            }
+        }
+        trim_slot(&mut self.args, MAX_KEPT_SCRATCH_BYTES);
+        trim_slot(&mut self.stage_args, MAX_KEPT_SCRATCH_BYTES);
+        trim_slot(&mut self.rec_costs, MAX_KEPT_SCRATCH_BYTES);
+        trim_slot(&mut self.group_meta, MAX_KEPT_SCRATCH_BYTES);
         if let Some((_, _, state)) = self.args.as_mut() {
             *state = D3D12_RESOURCE_STATE_COMMON;
         }
         if let Some((_, state)) = self.counts.as_mut() {
             *state = D3D12_RESOURCE_STATE_COMMON;
         }
+        if self.batch_args.len() > MAX_KEPT_BATCH_CHUNKS {
+            for buf in self.batch_args.drain(MAX_KEPT_BATCH_CHUNKS..) {
+                crate::host::retire(buf);
+            }
+        }
+        if self.batch_counts.len() > MAX_KEPT_BATCH_CHUNKS {
+            for buf in self.batch_counts.drain(MAX_KEPT_BATCH_CHUNKS..) {
+                crate::host::retire(buf);
+            }
+        }
         self.batch_used = 0;
+        self.update_scratch_accounting();
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        let slot_b = |s: &Option<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)>| {
+            s.as_ref().map_or(0, |(_, cap, _)| *cap)
+        };
+        slot_b(&self.args)
+            + self.counts.as_ref().map_or(0, |_| 512)
+            + slot_b(&self.stage_args)
+            + slot_b(&self.rec_costs)
+            + slot_b(&self.group_meta)
+            + (self.batch_args.len() as u64) * u64::from(batch::BATCHES * batch::JOBS * batch::SLOT)
+            + (self.batch_counts.len() as u64)
+                * u64::from(batch::BATCHES * batch::JOBS * batch::COUNT_SLOT)
+    }
+
+    fn update_scratch_accounting(&mut self) {
+        let now = self.allocated_bytes();
+        if now == self.tracked_bytes {
+            return;
+        }
+        let prev = self.tracked_bytes;
+        self.tracked_bytes = now;
+        if now >= prev {
+            let delta = now - prev;
+            let live = SCRATCH_LIVE_BYTES
+                .fetch_add(delta, std::sync::atomic::Ordering::Relaxed)
+                + delta;
+            SCRATCH_PEAK_BYTES.fetch_max(live, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            SCRATCH_LIVE_BYTES.fetch_sub(prev - now, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -271,7 +387,10 @@ ByteAddressBuffer src_count_buf : register(t1);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer out_count : register(u1);
 RWByteAddressBuffer budget : register(u2);
-static const uint BUDGET = 1u << 27;
+#ifndef BUDGET_SHIFT
+#define BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << BUDGET_SHIFT;
 static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2u;
@@ -379,9 +498,10 @@ void main(uint gi : SV_GroupIndex) {
                     g = uint3(0u, 0u, 0u);
                 }
                 asked_mesh = g.x;
-                g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
+                // Console DispatchMesh indirect args are 1D (`X` only; e.g. `CS_CalcChunkOffsets` writes `(X, 0, 0, 0)`).
+                g = (g.x > 0u) ? uint3(g.x, 1u, 1u) : uint3(0u, min(g.y, 1u), min(g.z, 1u));
                 groups = g;
-                cost = (g.x > 0u && g.y > 0u && g.z > 0u) ? (g.x * g.y * g.z * 128u) : 0u;
+                cost = (g.x > 0u) ? (g.x * 128u) : 0u;
             }
         }
         s_cost[gi] = cost;
@@ -478,7 +598,10 @@ RWByteAddressBuffer stage_args : register(u0);
 RWByteAddressBuffer rec_costs : register(u1);
 RWByteAddressBuffer group_meta : register(u2);
 RWByteAddressBuffer budget : register(u3);
-static const uint BUDGET = 1u << 27;
+#ifndef BUDGET_SHIFT
+#define BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << BUDGET_SHIFT;
 static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
 groupshared uint s_cost[256];
@@ -540,8 +663,8 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupID, uint gi : S
                 g = uint3(0u, 0u, 0u);
             }
             asked_mesh = g.x;
-            g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
-            cost = (g.x > 0u && g.y > 0u && g.z > 0u) ? (g.x * g.y * g.z * 128u) : 0u;
+            g = (g.x > 0u) ? uint3(g.x, 1u, 1u) : uint3(0u, min(g.y, 1u), min(g.z, 1u));
+            cost = (g.x > 0u) ? (g.x * 128u) : 0u;
             if (cost > 0u) {
                 stage_args.Store3(stg_at, g);
                 for (uint off = 12u; off < stride; off += 4u) {
@@ -603,7 +726,10 @@ RWByteAddressBuffer rec_costs : register(u0);
 RWByteAddressBuffer group_meta : register(u1);
 RWByteAddressBuffer out_count : register(u2);
 RWByteAddressBuffer budget : register(u3);
-static const uint BUDGET = 1u << 27;
+#ifndef BUDGET_SHIFT
+#define BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << BUDGET_SHIFT;
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
@@ -732,7 +858,10 @@ RWByteAddressBuffer dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWByteAddressBuffer budget : register(u1);
-static const uint BUDGET = 1u << 27;
+#ifndef BUDGET_SHIFT
+#define BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << BUDGET_SHIFT;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
@@ -792,8 +921,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint was;
         budget.InterlockedMax(4, g.x, was);
         budget.InterlockedAdd(8, min(g.x, 1u << 24), was);
-        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
+        g = (g.x > 0u) ? uint3(g.x, 1u, 1u) : uint3(0u, min(g.y, 1u), min(g.z, 1u));
+        cost = (g.x > 0u) ? (g.x * 128u) : 0u;
         groups = g;
     }
     bool over = false;
@@ -871,14 +1000,15 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 }
 
 fn make_from(device: &ID3D12Device, source: &str, label: &str) -> windows::core::Result<Clamp> {
+    let defined = format!("#define BUDGET_SHIFT {}\n{source}", budget_shift());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let cname = std::ffi::CString::new(label).unwrap_or_else(|_| std::ffi::CString::new("cs").unwrap());
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
+            defined.as_ptr().cast(),
+            defined.len(),
             windows::core::PCSTR(cname.as_ptr().cast()),
             None,
             None,
@@ -1000,7 +1130,10 @@ pub(crate) fn bound(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    list.end_render_pass();
+    list.flush_pending_clears();
     sources_read(list, src, count);
+    list.flush_buffer_barriers();
     record_clamp(c, &list.list, &dst, budget, src, count, spec).then_some(dst)
 }
 
@@ -1021,7 +1154,10 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    list.end_render_pass();
+    list.flush_pending_clears();
     sources_read(list, src, None);
+    list.flush_buffer_barriers();
     record_clamp_as(c, &list.list, &dst, budget, src, None, spec, AHEAD).then_some(dst)
 }
 
@@ -1044,8 +1180,105 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let dst = list.indirect_scratch(u64::from(SPLIT) * PART_BYTES)?;
+    list.end_render_pass();
+    list.flush_pending_clears();
     sources_read(list, src, None);
+    list.flush_buffer_barriers();
     record_clamp_as(c, &list.list, &dst, budget, src, None, spec, IN_PARTS).then_some(dst)
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum CompactPath {
+    BatchOpen,
+    Split,
+    Ordered,
+    Large,
+}
+
+const COMPACT_PATHS: [&str; 4] = ["batch_open", "split", "ordered", "large"];
+
+struct CompactProfile {
+    calls: std::sync::atomic::AtomicU64,
+    us: std::sync::atomic::AtomicU64,
+    mutex_us: std::sync::atomic::AtomicU64,
+    scratch_us: std::sync::atomic::AtomicU64,
+    source_us: std::sync::atomic::AtomicU64,
+    record_us: std::sync::atomic::AtomicU64,
+    slow_at: std::sync::atomic::AtomicU64,
+}
+
+impl CompactProfile {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            calls: AtomicU64::new(0),
+            us: AtomicU64::new(0),
+            mutex_us: AtomicU64::new(0),
+            scratch_us: AtomicU64::new(0),
+            source_us: AtomicU64::new(0),
+            record_us: AtomicU64::new(0),
+            slow_at: AtomicU64::new(0),
+        }
+    }
+}
+
+static COMPACT_PROFILE: [CompactProfile; COMPACT_PATHS.len()] =
+    [const { CompactProfile::new() }; COMPACT_PATHS.len()];
+
+fn compact_path(how: u32, records: u32) -> CompactPath {
+    if how == IN_PARTS {
+        CompactPath::Split
+    } else if records > COMPACT_ORDERED_MAX {
+        CompactPath::Large
+    } else {
+        CompactPath::Ordered
+    }
+}
+
+pub(crate) fn take_compact_profile() -> [(&'static str, [u64; 6]); COMPACT_PATHS.len()] {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::array::from_fn(|i| {
+        let p = &COMPACT_PROFILE[i];
+        (COMPACT_PATHS[i], [&p.calls, &p.us, &p.mutex_us, &p.scratch_us, &p.source_us, &p.record_us]
+            .map(|v| v.swap(0, Relaxed)))
+    })
+}
+
+fn note_compact(
+    path: CompactPath,
+    list: &HostList,
+    records: u32,
+    started: std::time::Instant,
+    times: [std::time::Duration; 4],
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let p = &COMPACT_PROFILE[path as usize];
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    p.calls.fetch_add(1, Relaxed);
+    p.us.fetch_add(elapsed_us, Relaxed);
+    for (counter, elapsed) in [&p.mutex_us, &p.scratch_us, &p.source_us, &p.record_us].into_iter().zip(times) {
+        counter.fetch_add(elapsed.as_micros() as u64, Relaxed);
+    }
+    crate::profiler::add(crate::profiler::Metric::CompactUs, elapsed_us);
+    crate::profiler::add(crate::profiler::Metric::CompactCalls, 1);
+    if elapsed_us >= 5_000 {
+        let now = crate::host::now_ms();
+        let last = p.slow_at.load(Relaxed);
+        if (last == 0 || now.saturating_sub(last) >= 1_000)
+            && p.slow_at.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_ok()
+        {
+            tracing::warn!(
+                path = COMPACT_PATHS[path as usize],
+                frame = crate::frame::current(),
+                list = ?windows::core::Interface::as_raw(&list.list),
+                thread = ?std::thread::current().id(),
+                input_records = records,
+                elapsed_us,
+                "slow indirect compaction"
+            );
+        }
+    }
 }
 
 /// Compacts up to `records` indirect records into the list's [`CompactionScratch`],
@@ -1058,79 +1291,75 @@ pub(crate) fn bound_compact(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<Compacted> {
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let comp = compactors()?;
-    let budget = list.budget()?;
-    let (dst_args, args_before, dst_counts, counts_before) = list.prepare_compact(bytes)?;
-    sources_read(list, src, count);
-    if spec.2 <= COMPACT_ORDERED_MAX {
-        record_compact_ordered(
-            &comp.ordered,
-            &list.list,
-            (&dst_args, args_before),
-            (&dst_counts, counts_before),
-            budget,
-            src,
-            count,
-            spec,
-            0,
-        )
-        .then_some(Compacted {
-            args: dst_args,
-            args_offset: 0,
-            count: Some((dst_counts, 0)),
-            managed: true,
-        })
-    } else {
-        let stage = list.prepare_large_stage(bytes, spec.2)?;
-        record_compact_large(
-            comp,
-            &list.list,
-            (&dst_args, args_before),
-            (&dst_counts, counts_before),
-            &stage,
-            budget,
-            src,
-            count,
-            spec,
-            0,
-        )
-        .then_some(Compacted {
-            args: dst_args,
-            args_offset: 0,
-            count: Some((dst_counts, 0)),
-            managed: true,
-        })
-    }
+    bound_compact_inner(list, src, count, spec, 0)
 }
 
 /// [`bound_split`] with per-part `0/1` compaction counts so DG2 skips part 1
 /// completely when `groups.x <= 65535`.
 pub(crate) fn bound_split_compact(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<Compacted> {
-    let spec = (2, 12, 1);
-    validate_layout(spec, src.1, None)?;
+    bound_compact_inner(list, src, None, (2, 12, 1), IN_PARTS)
+}
+
+fn bound_compact_inner(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+) -> Option<Compacted> {
+    let started = std::time::Instant::now();
+    let source = prepare_compact_sources(src, count, spec)?;
+    let path = compact_path(how, spec.2);
     let comp = compactors()?;
+    let scratch_started = std::time::Instant::now();
     let budget = list.budget()?;
-    let (dst_args, args_before, dst_counts, counts_before) =
-        list.prepare_compact(u64::from(SPLIT) * PART_BYTES)?;
-    sources_read(list, src, None);
-    record_compact_ordered(
-        &comp.ordered,
-        &list.list,
-        (&dst_args, args_before),
-        (&dst_counts, counts_before),
-        budget,
-        src,
-        None,
-        spec,
-        IN_PARTS,
-    )
-    .then_some(Compacted {
-        args: dst_args,
+    if !budget.is_multiple_of(4) {
+        return None;
+    }
+    let args_bytes = if how == IN_PARTS { u64::from(SPLIT) * PART_BYTES } else { source.bytes };
+    let waiting = std::time::Instant::now();
+    let mut scratch = list.compaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mutex = waiting.elapsed();
+    scratch.take_landed_for_compact();
+    let buffers = scratch.prepare_compact(args_bytes)?;
+    let stage = if matches!(path, CompactPath::Large) {
+        Some(scratch.prepare_large_stage(source.bytes, spec.2)?)
+    } else {
+        None
+    };
+    let args = (&buffers.args.0, buffers.args.2);
+    let counts = (&buffers.counts.0, buffers.counts.1);
+    let scratch_time = scratch_started.elapsed().saturating_sub(mutex);
+
+    let states_started = std::time::Instant::now();
+    list.end_render_pass();
+    list.flush_pending_clears();
+    sources_read(list, src, count);
+    list.flush_buffer_barriers();
+    let states_time = states_started.elapsed();
+    let recording = std::time::Instant::now();
+    let gpu_ev = list.prof_gpu_begin(crate::profiler::GpuOpKey::HostIndirectCompact);
+    let recorded = if let Some(stage) = &stage {
+        record_compact_large(comp, &list.list, args, counts, stage, budget, &source, spec, how)
+    } else {
+        record_compact_ordered(&comp.ordered, &list.list, args, counts, budget, &source, spec, how)
+    };
+    list.prof_gpu_end(gpu_ev);
+    let record_time = recording.elapsed();
+    if !recorded {
+        return None;
+    }
+
+    let result = Compacted {
+        args: buffers.args.0.clone(),
         args_offset: 0,
-        count: Some((dst_counts, 0)),
+        count: Some((buffers.counts.0.clone(), 0)),
         managed: true,
-    })
+    };
+    scratch.commit_compact(list, buffers, stage);
+    drop(scratch);
+    note_compact(path, list, spec.2, started, [mutex, scratch_time, states_time, record_time]);
+    Some(result)
 }
 
 /// Opens a batched single-record compaction pass (`<= 256` jobs across up to 4
@@ -1141,10 +1370,7 @@ pub(crate) fn open_batch(
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource, ID3D12Resource)> {
-    let comp = compactors()?;
-    let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
-    let (dst_args, args_base, dst_counts, counts_base, before) = list.batch_place()?;
+    let started = std::time::Instant::now();
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: live D3D12 buffer resource.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|a| a.is_multiple_of(4))
@@ -1152,6 +1378,25 @@ pub(crate) fn open_batch(
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
+    let comp = compactors()?;
+    let scratch_started = std::time::Instant::now();
+    let budget = list.budget()?;
+    if !budget.is_multiple_of(4) {
+        return None;
+    }
+    let mut mutex = std::time::Duration::ZERO;
+    let (jobs, at) = list.scratch_with_wait(batch::TABLE, Some(&mut mutex))?;
+    let waiting = std::time::Instant::now();
+    let mut scratch = list.compaction.lock().unwrap_or_else(|e| e.into_inner());
+    mutex += waiting.elapsed();
+    scratch.take_landed_for_batch();
+    let (dst_args, args_base, dst_counts, counts_base, before) = scratch.batch_place()?;
+    drop(scratch);
+    let scratch_time = scratch_started.elapsed().saturating_sub(mutex);
+
+    let states_started = std::time::Instant::now();
+    list.end_render_pass();
+    list.flush_pending_clears();
     list.begin_command();
     list.buffer_state(source.1, BUFFER_READ);
     let others = recent
@@ -1165,8 +1410,12 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, addr);
         }
     }
+    list.flush_buffer_barriers();
+    let states_time = states_started.elapsed();
+    let recording = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    let gpu_ev = list.prof_gpu_begin(crate::profiler::GpuOpKey::HostIndirectCompact);
     batch::record(
         &comp.batch,
         &list.list,
@@ -1177,6 +1426,9 @@ pub(crate) fn open_batch(
         sources,
         jobs,
     );
+    list.prof_gpu_end(gpu_ev);
+    note_compact(CompactPath::BatchOpen, list, 1, started,
+        [mutex, scratch_time, states_time, recording.elapsed()]);
     // SAFETY: `at` points to `batch::TABLE` bytes of mapped upload scratch alive
     // until `HostList::reset`.
     let table = unsafe { batch::Table::new(at, args_base, counts_base, ids) };
@@ -1314,38 +1566,55 @@ fn record_clamp_as(
     true
 }
 
-fn rebase_addresses(
-    (src, src_offset): (&ID3D12Resource, u64),
+#[derive(Debug, PartialEq, Eq)]
+struct PreparedCompact {
     bytes: u64,
+    src_gpu: u64,
+    args_offset: u32,
+    count_gpu: u64,
+    has_count: u32,
+    count_offset: u32,
+}
+
+fn prepare_compact_sources(
+    src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
-) -> Option<(u64, u32, u64, u32, u32)> {
-    // SAFETY: live D3D12 buffer resources.
-    let src_base = unsafe { src.GetGPUVirtualAddress() };
-    if !src_base.is_multiple_of(4) {
-        return None;
-    }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => (src_base.checked_add(src_offset)?, 0),
+    spec: (u32, u32, u32),
+) -> Option<PreparedCompact> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    // SAFETY: live D3D12 buffers.
+    let gpu = |(buffer, offset): (&ID3D12Resource, u64)| {
+        (unsafe { buffer.GetGPUVirtualAddress() }, offset)
     };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return None;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => (base.checked_add(off)?, 1u32, 0u32),
-            }
+    rebase_addresses(gpu(src), bytes, count.map(gpu))
+}
+
+fn rebase_addresses(
+    (base, offset): (u64, u64),
+    bytes: u64,
+    count: Option<(u64, u64)>,
+) -> Option<PreparedCompact> {
+    let rebase = |base: u64, offset: u64, bytes: u64| {
+        if !base.is_multiple_of(4) || !offset.is_multiple_of(4) {
+            return None;
         }
-        None => (src_gpu, 0u32, 0u32),
+        let end = offset.checked_add(bytes)?;
+        base.checked_add(end)?;
+        if end <= u64::from(u32::MAX) {
+            Some((base, offset as u32))
+        } else {
+            Some((base + offset, 0))
+        }
     };
-    Some((src_gpu, args_offset, count_gpu, has_count, count_offset))
+    let (src_gpu, args_offset) = rebase(base, offset, bytes)?;
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((base, offset)) => {
+            let (gpu, offset) = rebase(base, offset, 4)?;
+            (gpu, 1, offset)
+        }
+        None => (src_gpu, 0, 0),
+    };
+    Some(PreparedCompact { bytes, src_gpu, args_offset, count_gpu, has_count, count_offset })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1355,19 +1624,11 @@ fn record_compact_ordered(
     (dst_args, args_before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     (dst_counts, counts_before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
+    source: &PreparedCompact,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
 ) -> bool {
-    let Some(bytes) = validate_layout((kind, stride, records), src.1, count.map(|(_, off)| off)) else {
-        return false;
-    };
-    let Some((src_gpu, args_offset, count_gpu, has_count, count_offset)) =
-        rebase_addresses(src, bytes, count)
-    else {
-        return false;
-    };
+    let PreparedCompact { src_gpu, args_offset, count_gpu, has_count, count_offset, .. } = *source;
     // SAFETY: live D3D12 buffers.
     let (dst_args_gpu, dst_counts_gpu) =
         unsafe { (dst_args.GetGPUVirtualAddress(), dst_counts.GetGPUVirtualAddress()) };
@@ -1389,21 +1650,23 @@ fn record_compact_ordered(
     ];
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    let mut pre = Vec::with_capacity(3);
-    pre.push(uav_barrier());
+    let mut pre = [uav_barrier(), uav_barrier(), uav_barrier()];
+    let mut pre_len = 1usize;
     if args_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-        pre.push(transition(
+        pre[pre_len] = transition(
             dst_args,
             args_before,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        ));
+        );
+        pre_len += 1;
     }
     if counts_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-        pre.push(transition(
+        pre[pre_len] = transition(
             dst_counts,
             counts_before,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        ));
+        );
+        pre_len += 1;
     }
     let post = [
         transition(
@@ -1419,7 +1682,7 @@ fn record_compact_ordered(
     ];
     // SAFETY: open command list, live pipelines and resources.
     unsafe {
-        l.ResourceBarrier(&pre);
+        l.ResourceBarrier(&pre[..pre_len]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
@@ -1442,27 +1705,19 @@ fn record_compact_large(
     (dst_counts, counts_before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     stage: &LargeStage,
     budget: u64,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
+    source: &PreparedCompact,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
 ) -> bool {
-    let Some(bytes) = validate_layout((kind, stride, records), src.1, count.map(|(_, off)| off)) else {
-        return false;
-    };
-    let Some((src_gpu, args_offset, count_gpu, has_count, count_offset)) =
-        rebase_addresses(src, bytes, count)
-    else {
-        return false;
-    };
+    let PreparedCompact { src_gpu, args_offset, count_gpu, has_count, count_offset, .. } = *source;
     // SAFETY: live D3D12 buffers.
     let (dst_args_gpu, dst_counts_gpu, stage_gpu, costs_gpu, meta_gpu) = unsafe {
         (
             dst_args.GetGPUVirtualAddress(),
             dst_counts.GetGPUVirtualAddress(),
-            stage.stage_args.GetGPUVirtualAddress(),
-            stage.rec_costs.GetGPUVirtualAddress(),
-            stage.group_meta.GetGPUVirtualAddress(),
+            stage.stage_args.0.GetGPUVirtualAddress(),
+            stage.rec_costs.0.GetGPUVirtualAddress(),
+            stage.group_meta.0.GetGPUVirtualAddress(),
         )
     };
     if !dst_args_gpu.is_multiple_of(4)
@@ -1487,21 +1742,25 @@ fn record_compact_large(
     let groups = records.div_ceil(256).max(1);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    let mut pre = Vec::with_capacity(6);
-    pre.push(uav_barrier());
+    let mut pre = [
+        uav_barrier(),
+        uav_barrier(),
+        uav_barrier(),
+        uav_barrier(),
+        uav_barrier(),
+        uav_barrier(),
+    ];
+    let mut pre_len = 1usize;
     for (buf, before) in [
         (dst_args, args_before),
         (dst_counts, counts_before),
-        (&stage.stage_args, stage.stage_before),
-        (&stage.rec_costs, stage.costs_before),
-        (&stage.group_meta, stage.meta_before),
+        (&stage.stage_args.0, stage.stage_args.2),
+        (&stage.rec_costs.0, stage.rec_costs.2),
+        (&stage.group_meta.0, stage.group_meta.2),
     ] {
         if before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-            pre.push(transition(
-                buf,
-                before,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            ));
+            pre[pre_len] = transition(buf, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            pre_len += 1;
         }
     }
     let post = [
@@ -1518,7 +1777,7 @@ fn record_compact_large(
     ];
     // SAFETY: open command list, live pipelines and resources.
     unsafe {
-        l.ResourceBarrier(&pre);
+        l.ResourceBarrier(&pre[..pre_len]);
         // Pass 1: parallel clamp + stage + per-group live/cost summary.
         l.SetComputeRootSignature(&comp.large_stage.root);
         l.SetPipelineState(&comp.large_stage.pso);
@@ -1543,7 +1802,13 @@ fn record_compact_large(
         l.SetComputeRootUnorderedAccessView(5, budget);
         l.Dispatch(1, 1, 1);
 
-        l.ResourceBarrier(&[uav_barrier()]);
+        // Pass 3 reads only `stage_args` (written in Pass 1), `rec_costs`, and
+        // `group_meta` (written in Pass 2) — targeted UAV barriers avoid a
+        // full-pipeline NULL UAV flush.
+        l.ResourceBarrier(&[
+            uav_barrier_for(&stage.rec_costs.0),
+            uav_barrier_for(&stage.group_meta.0),
+        ]);
         // Pass 3: parallel in-group exclusive scan + exact ordered scatter.
         l.SetComputeRootSignature(&comp.large_scatter.root);
         l.SetPipelineState(&comp.large_scatter.pso);
@@ -1563,6 +1828,9 @@ fn record_compact_large(
 /// After indirect execution (or if preparation failed after [`bound`]):
 /// returns the scratch buffer to the common state for the next call.
 pub(crate) fn done(list: &HostList, scratch: &ID3D12Resource) {
+    list.end_render_pass();
+    list.flush_pending_clears();
+    list.flush_buffer_barriers();
     done_on(&list.list, scratch);
 }
 
@@ -1584,6 +1852,19 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer matching `host::transition`; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }
@@ -1835,6 +2116,30 @@ void main() {
     /// ahead with the relay, whose pieces are fetched flight by flight) it
     /// stores the hash it made: each compare flags what changed since the
     /// compare before it, also a change back.
+    #[test]
+    fn compact_preparation_rebases_large_offsets_before_recording() {
+        let large = 1u64 << 32;
+        assert_eq!(
+            rebase_addresses((0x1000, large), 32, Some((0x2000, large - 4))),
+            Some(PreparedCompact {
+                bytes: 32,
+                src_gpu: 0x1000 + large,
+                args_offset: 0,
+                count_gpu: 0x2000 + large - 4,
+                has_count: 1,
+                count_offset: 0,
+            })
+        );
+        let split = rebase_addresses((0x1000, 16), 12, None).unwrap();
+        assert_eq!((split.args_offset, split.count_gpu, split.has_count), (16, 0x1000, 0));
+        assert!(rebase_addresses((0x1000, 2), 12, None).is_none());
+        assert!(rebase_addresses((0x1000, 4), 12, Some((0x2001, 0))).is_none());
+        assert!(rebase_addresses((u64::MAX - 3, 4), 12, None).is_none());
+        assert_eq!(COMPACT_PATHS[compact_path(IN_PARTS, 1) as usize], "split");
+        assert_eq!(COMPACT_PATHS[compact_path(0, COMPACT_ORDERED_MAX) as usize], "ordered");
+        assert_eq!(COMPACT_PATHS[compact_path(0, COMPACT_ORDERED_MAX + 1) as usize], "large");
+    }
+
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
         let Some(mut warp) = WarpHarness::new() else {
@@ -2521,8 +2826,7 @@ void main() {
             (&dst_args, D3D12_RESOURCE_STATE_COMMON),
             (&dst_cnt, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
-            (&src_buf, 0),
-            None,
+            &prepare_compact_sources((&src_buf, 0), None, (KIND_INDEXED, STRIDE, RECORDS)).unwrap(),
             (KIND_INDEXED, STRIDE, RECORDS),
             0,
         ));
@@ -2600,12 +2904,17 @@ void main() {
         let dst_args = warp.default_uav(total_bytes);
         let dst_cnt = warp.default_uav(512);
         let stage = LargeStage {
-            stage_args: warp.default_uav(total_bytes),
-            stage_before: D3D12_RESOURCE_STATE_COMMON,
-            rec_costs: warp.default_uav(u64::from(RECORDS) * 4),
-            costs_before: D3D12_RESOURCE_STATE_COMMON,
-            group_meta: warp.default_uav(u64::from(RECORDS.div_ceil(256)) * 16),
-            meta_before: D3D12_RESOURCE_STATE_COMMON,
+            stage_args: (warp.default_uav(total_bytes), total_bytes, D3D12_RESOURCE_STATE_COMMON),
+            rec_costs: (
+                warp.default_uav(u64::from(RECORDS) * 4),
+                u64::from(RECORDS) * 4,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            group_meta: (
+                warp.default_uav(u64::from(RECORDS.div_ceil(256)) * 16),
+                u64::from(RECORDS.div_ceil(256)) * 16,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
         };
 
         // Populate 5000 draws: ~70% have instanceCount == 0; surviving draws
@@ -2645,8 +2954,7 @@ void main() {
             (&dst_cnt, D3D12_RESOURCE_STATE_COMMON),
             &stage,
             budget_gpu,
-            (&src_buf, 0),
-            None,
+            &prepare_compact_sources((&src_buf, 0), None, (KIND_DRAW, STRIDE, RECORDS)).unwrap(),
             (KIND_DRAW, STRIDE, RECORDS),
             0,
         ));
@@ -2679,17 +2987,17 @@ void main() {
                     D3D12_RESOURCE_STATE_COMMON,
                 ),
                 transition(
-                    &stage.stage_args,
+                    &stage.stage_args.0,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COMMON,
                 ),
                 transition(
-                    &stage.rec_costs,
+                    &stage.rec_costs.0,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COMMON,
                 ),
                 transition(
-                    &stage.group_meta,
+                    &stage.group_meta.0,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COMMON,
                 ),
@@ -2740,7 +3048,7 @@ void main() {
         let (_hits_buf, hits_ptr, hits_gpu) = warp.shared_buffer(256);
         let (read_cnt, read_cnt_ptr, _) = warp.shared_buffer(256);
         let dst_args = warp.default_uav(u64::from(batch::JOBS * batch::SLOT));
-        let dst_counts = warp.default_uav(u64::from(batch::JOBS * 4));
+        let dst_counts = warp.default_uav(u64::from(batch::JOBS * batch::COUNT_SLOT));
         let sig = warp.signature(KIND_DISPATCH, 12);
 
         // 4 records in src0: [live(3,1,1), empty(0,1,1), live(2,1,1), empty(4,0,1)]
@@ -2796,7 +3104,13 @@ void main() {
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            warp.list.CopyBufferRegion(&read_cnt, 0, &dst_counts, 0, 16);
+            warp.list.CopyBufferRegion(
+                &read_cnt,
+                0,
+                &dst_counts,
+                0,
+                u64::from(4 * batch::COUNT_SLOT),
+            );
             warp.list.ResourceBarrier(&[
                 transition(
                     &dst_args,
@@ -2815,8 +3129,8 @@ void main() {
         // SAFETY: GPU completed.
         let (hits, counts) = unsafe {
             let hits = (hits_ptr as *const u32).read_volatile();
-            let c = std::slice::from_raw_parts(read_cnt_ptr.cast::<u32>().cast_const(), 4).to_vec();
-            (hits, c)
+            let c = std::slice::from_raw_parts(read_cnt_ptr.cast::<u32>().cast_const(), 8);
+            (hits, vec![c[0], c[2], c[4], c[6]])
         };
         assert_eq!(counts, vec![1, 0, 1, 0], "batch counts must elide empty jobs");
         assert_eq!(hits, 3 + 2 + 3, "only live batched jobs (including dup) must execute");
@@ -2840,7 +3154,7 @@ void main() {
         let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
         let (read_cnt, read_cnt_ptr, _) = warp.shared_buffer(256);
         let dst_args = warp.default_uav(u64::from(batch::JOBS * batch::SLOT));
-        let dst_counts = warp.default_uav(u64::from(batch::JOBS * 4));
+        let dst_counts = warp.default_uav(u64::from(batch::JOBS * batch::COUNT_SLOT));
         let ord_args = warp.default_uav(256);
         let ord_cnt = warp.default_uav(512);
 
@@ -2878,8 +3192,7 @@ void main() {
             (&ord_args, D3D12_RESOURCE_STATE_COMMON),
             (&ord_cnt, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
-            (&src_buf, 0),
-            None,
+            &prepare_compact_sources((&src_buf, 0), None, (KIND_MESH, 16, 2)).unwrap(),
             (KIND_MESH, 16, 2),
             0,
         ));
@@ -2897,8 +3210,9 @@ void main() {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 ),
             ]);
-            warp.list.CopyBufferRegion(&read_cnt, 0, &dst_counts, 0, 16);
-            warp.list.CopyBufferRegion(&read_cnt, 16, &ord_cnt, 0, 4);
+            let batch_cnt_bytes = u64::from(4 * batch::COUNT_SLOT);
+            warp.list.CopyBufferRegion(&read_cnt, 0, &dst_counts, 0, batch_cnt_bytes);
+            warp.list.CopyBufferRegion(&read_cnt, batch_cnt_bytes, &ord_cnt, 0, 4);
             warp.list.ResourceBarrier(&[
                 transition(
                     &dst_args,
@@ -2926,14 +3240,111 @@ void main() {
 
         // SAFETY: GPU completed.
         let (batch_counts, ordered_count, spent, largest_mesh) = unsafe {
-            let r = std::slice::from_raw_parts(read_cnt_ptr.cast::<u32>().cast_const(), 5);
+            let r = std::slice::from_raw_parts(read_cnt_ptr.cast::<u32>().cast_const(), 9);
             let b = std::slice::from_raw_parts(budget_ptr.cast::<u32>().cast_const(), 3);
-            ([r[0], r[1], r[2], r[3]], r[4], b[0], b[1])
+            ([r[0], r[2], r[4], r[6]], r[8], b[0], b[1])
         };
         assert_eq!(batch_counts, [0, 1, 0, 1], "batch must reject 0xFFFF_FFFF mesh & >=MOST_DRAW");
         assert_eq!(ordered_count, 1, "ordered compactor must strip 0xFFFF_FFFF mesh slot");
         assert_eq!(spent, (12 * 128) + 128 + (12 * 128), "rejected slots must spend zero budget");
         assert_eq!(largest_mesh, 12, "rejected 0xFFFF_FFFF mesh slot must not poison mesh telemetry");
+    }
+
+    #[test]
+    fn warp_1d_mesh_dispatch_promotes_zero_yz_to_one() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let comp = Compactors::make_for(&warp.device).expect("compactors must compile on WARP");
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 32;
+
+        let (src_buf, src_ptr, src_gpu) = warp.shared_buffer(256);
+        let (jobs_buf, jobs_ptr, jobs_gpu) = warp.shared_buffer(batch::TABLE);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (read_buf, read_ptr, _) = warp.shared_buffer(512);
+        let batch_args = warp.default_uav(u64::from(batch::JOBS * batch::SLOT));
+        let batch_cnt = warp.default_uav(u64::from(batch::JOBS * batch::COUNT_SLOT));
+        let ord_args = warp.default_uav(256);
+        let ord_cnt = warp.default_uav(512);
+        let clamp_args = warp.default_uav(256);
+
+        // SAFETY: mapped buffers have sufficient capacity.
+        unsafe {
+            let w = std::slice::from_raw_parts_mut(src_ptr.cast::<u32>(), 24);
+            w.fill(0);
+            w[0..4].copy_from_slice(&[7, 0, 0, 0]);
+            w[8..12].copy_from_slice(&[0, 0, 0, 0]);
+            w[16..20].copy_from_slice(&[u32::MAX, 0, 0, 0]);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(read_ptr, 0xCC, 512);
+
+            let mut table = batch::Table::new(jobs_ptr, 0, 0, [7, 0, 0, 0]);
+            assert!(table.place(7, 0, KIND_MESH).is_some());
+            assert!(table.place(7, 32, KIND_MESH).is_some());
+            assert!(table.place(7, 64, KIND_MESH).is_some());
+        }
+        let _ = &jobs_buf;
+
+        batch::record(
+            &comp.batch,
+            &warp.list,
+            &batch_args,
+            &batch_cnt,
+            D3D12_RESOURCE_STATE_COMMON,
+            budget_gpu,
+            [src_gpu; batch::SOURCES],
+            jobs_gpu,
+        );
+        assert!(record_compact_ordered(
+            &comp.ordered,
+            &warp.list,
+            (&ord_args, D3D12_RESOURCE_STATE_COMMON),
+            (&ord_cnt, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            &prepare_compact_sources((&src_buf, 0), None, (KIND_MESH, STRIDE, 3)).unwrap(),
+            (KIND_MESH, STRIDE, 3),
+            0,
+        ));
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            &clamp_args,
+            budget_gpu,
+            (&src_buf, 0),
+            None,
+            (KIND_MESH, STRIDE, 3),
+            0,
+        ));
+        done_on(&warp.list, &clamp_args);
+        // SAFETY: open command list; copy results to readback buffer.
+        unsafe {
+            warp.list.ResourceBarrier(&[
+                transition(&batch_args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&batch_cnt, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&ord_args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&ord_cnt, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&clamp_args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            warp.list.CopyBufferRegion(&read_buf, 0, &batch_args, 0, 96);
+            warp.list.CopyBufferRegion(&read_buf, 96, &batch_cnt, 0, 24);
+            warp.list.CopyBufferRegion(&read_buf, 128, &ord_args, 0, 32);
+            warp.list.CopyBufferRegion(&read_buf, 160, &ord_cnt, 0, 4);
+            warp.list.CopyBufferRegion(&read_buf, 192, &clamp_args, 0, 96);
+        }
+        warp.submit_and_wait();
+
+        // SAFETY: GPU completed.
+        let r = unsafe { std::slice::from_raw_parts(read_ptr.cast::<u32>().cast_const(), 128) };
+        assert_eq!(&r[0..3], &[7, 1, 1], "batch must promote (7,0,0) -> (7,1,1)");
+        assert_eq!(&r[8..11], &[0, 0, 0], "batch must keep (0,0,0) empty");
+        assert_eq!(&r[16..19], &[0, 0, 0], "batch must reject (u32::MAX,0,0)");
+        assert_eq!([r[24], r[26], r[28]], [1, 0, 0], "batch counts for (7,0,0), (0,0,0), (MAX,0,0)");
+        assert_eq!(&r[32..35], &[7, 1, 1], "ordered must promote (7,0,0) -> (7,1,1)");
+        assert_eq!(r[40], 1, "ordered count must keep (7,0,0)");
+        assert_eq!(&r[48..51], &[7, 1, 1], "clamp must promote (7,0,0) -> (7,1,1)");
+        assert_eq!(&r[56..59], &[0, 0, 0], "clamp must keep (0,0,0) empty");
+        assert_eq!(&r[64..67], &[0, 0, 0], "clamp must reject (u32::MAX,0,0)");
     }
 
     /// `bound_split_compact` (`IN_PARTS`) must emit per-part `0/1` counts so the
@@ -2966,8 +3377,7 @@ void main() {
                 (&dst_args, D3D12_RESOURCE_STATE_COMMON),
                 (&dst_cnt, D3D12_RESOURCE_STATE_COMMON),
                 budget_gpu,
-                (&src_buf, 0),
-                None,
+                &prepare_compact_sources((&src_buf, 0), None, (2, 12, 1)).unwrap(),
                 (2, 12, 1),
                 IN_PARTS,
             ));
@@ -3018,6 +3428,146 @@ void main() {
         }
     }
 
+    /// `batch::KIND_SPLIT_DISPATCH` must split each batched dispatch record into
+    /// two parts (`[min(x, 65535), y, z]` + `[min(x.saturating_sub(65535), 65535), y, z]`)
+    /// with per-part `0/1` counts at `count_off + 0` and `count_off + 4`, clamping
+    /// `x > 131_070` cleanly and eliding empty parts/jobs.
+    #[test]
+    fn warp_batch_split_compact_handles_small_large_and_empty_dispatches() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let comp = Compactors::make_for(&warp.device).expect("compactors must compile on WARP");
+
+        let (src0, src0_ptr, src0_gpu) = warp.shared_buffer(256);
+        let (jobs_buf, jobs_ptr, jobs_gpu) = warp.shared_buffer(batch::TABLE);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_hits_buf, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        let (read_args, read_args_ptr, _) = warp.shared_buffer(256);
+        let (read_cnt, read_cnt_ptr, _) = warp.shared_buffer(256);
+        let dst_args = warp.default_uav(u64::from(batch::JOBS * batch::SLOT));
+        let dst_counts = warp.default_uav(u64::from(batch::JOBS * batch::COUNT_SLOT));
+        let sig = warp.signature(2, PART_BYTES as u32);
+
+        // 6 split-dispatch records (matching `COMPACT_ORDERED_SOURCE` `IN_PARTS`):
+        //  0: (500, 1, 1)     -> part0=(500,1,1) cnt=1, part1=(0,1,1) cnt=0
+        //  1: (70_000, 1, 1)  -> part0=(65535,1,1) cnt=1, part1=(4465,1,1) cnt=1
+        //  2: (0, 1, 1)       -> empty: cnt=[0, 0]
+        //  3: (65_535, 1, 1)  -> exact 1-part boundary: part0=(65535,1,1) cnt=1, part1 cnt=0
+        //  4: (131_070, 1, 1) -> exact 2-part max: part0=(65535,1,1), part1=(65535,1,1), cnt=[1,1]
+        //  5: (200_000, 1, 1) -> > 2*65535 clamped to 1 part (65535,1,1), cnt=[1,0]
+        // SAFETY: mapped buffers have sufficient capacity.
+        let (p0, p1, p2, p3, _p4, _p5) = unsafe {
+            let w = std::slice::from_raw_parts_mut(src0_ptr.cast::<u32>(), 18);
+            w[0..3].copy_from_slice(&[500, 1, 1]);
+            w[3..6].copy_from_slice(&[70_000, 1, 1]);
+            w[6..9].copy_from_slice(&[0, 1, 1]);
+            w[9..12].copy_from_slice(&[65_535, 1, 1]);
+            w[12..15].copy_from_slice(&[131_070, 1, 1]);
+            w[15..18].copy_from_slice(&[200_000, 1, 1]);
+            (budget_ptr as *mut u32).write_volatile(0);
+            (hits_ptr as *mut u32).write_volatile(0);
+            std::ptr::write_bytes(read_args_ptr, 0xEE, 256);
+            std::ptr::write_bytes(read_cnt_ptr, 0xFF, 256);
+
+            let mut table = batch::Table::new(jobs_ptr, 0, 0, [11, 0, 0, 0]);
+            let p0 = table.place(11, 0, batch::KIND_SPLIT_DISPATCH).unwrap();
+            let p1 = table.place(11, 12, batch::KIND_SPLIT_DISPATCH).unwrap();
+            let p2 = table.place(11, 24, batch::KIND_SPLIT_DISPATCH).unwrap();
+            let p3 = table.place(11, 36, batch::KIND_SPLIT_DISPATCH).unwrap();
+            let p4 = table.place(11, 48, batch::KIND_SPLIT_DISPATCH).unwrap();
+            let p5 = table.place(11, 60, batch::KIND_SPLIT_DISPATCH).unwrap();
+            (p0, p1, p2, p3, p4, p5)
+        };
+        let _ = (&src0, &jobs_buf);
+
+        batch::record(
+            &comp.batch,
+            &warp.list,
+            &dst_args,
+            &dst_counts,
+            D3D12_RESOURCE_STATE_COMMON,
+            budget_gpu,
+            [src0_gpu; batch::SOURCES],
+            jobs_gpu,
+        );
+        // SAFETY: open command list; execute first 4 jobs (both parts each) and read back all 6.
+        unsafe {
+            warp.list.SetComputeRootSignature(&warp.worker.root);
+            warp.list.SetPipelineState(&warp.worker.pso);
+            warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+            for (arg_off, cnt_off) in [p0, p1, p2, p3] {
+                for part in 0..SPLIT {
+                    warp.list.ExecuteIndirect(
+                        &sig,
+                        1,
+                        &dst_args,
+                        arg_off + u64::from(part) * PART_BYTES,
+                        Some(&dst_counts),
+                        cnt_off + u64::from(part) * 4,
+                    );
+                }
+            }
+            warp.list.ResourceBarrier(&[
+                transition(
+                    &dst_args,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                transition(
+                    &dst_counts,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+            ]);
+            warp.list.CopyBufferRegion(&read_args, 0, &dst_args, 0, u64::from(6 * batch::SLOT));
+            warp.list.CopyBufferRegion(
+                &read_cnt,
+                0,
+                &dst_counts,
+                0,
+                u64::from(6 * batch::COUNT_SLOT),
+            );
+            warp.list.ResourceBarrier(&[
+                transition(
+                    &dst_args,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+                transition(
+                    &dst_counts,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+            ]);
+        }
+        warp.submit_and_wait();
+
+        // SAFETY: GPU completed.
+        let (hits, counts, args) = unsafe {
+            let hits = (hits_ptr as *const u32).read_volatile();
+            let c = std::slice::from_raw_parts(read_cnt_ptr.cast::<u32>().cast_const(), 12).to_vec();
+            let a = std::slice::from_raw_parts(read_args_ptr.cast::<u32>().cast_const(), 48).to_vec();
+            (hits, c, a)
+        };
+        assert_eq!(
+            counts,
+            vec![1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0],
+            "split batch per-part counts must match [500, 70k, 0, 65535, 131070, 200k]"
+        );
+        // Slot 1 (70_000): part0=(65535,1,1), part1=(4465,1,1).
+        assert_eq!(&args[8..14], &[65_535, 1, 1, 4_465, 1, 1]);
+        // Slot 4 (131_070): exact 2-part max.
+        assert_eq!(&args[32..38], &[65_535, 1, 1, 65_535, 1, 1]);
+        // Slot 5 (200_000 > 2*65535): clamped to 1 part matching COMPACT_ORDERED_SOURCE.
+        assert_eq!(&args[40..46], &[65_535, 1, 1, 0, 1, 1]);
+        assert_eq!(
+            hits,
+            500 + 70_000 + 65_535,
+            "batched split ExecuteIndirect must execute exact live group count"
+        );
+    }
+
     /// Exercises `HostList` + `CompactionScratch` (`bound_compact`, `open_batch`,
     /// `close`, `execute`, `reset`) end-to-end on the real host device.
     #[test]
@@ -3057,5 +3607,45 @@ void main() {
         list.close();
         host.execute(&[&list]);
         list.reset();
+    }
+
+    #[test]
+    fn tree_fix_raises_budget_shift_only_when_enabled_across_all_shaders() {
+        use std::ffi::OsStr;
+        assert_eq!(budget_shift_for(None), 27);
+        assert_eq!(budget_shift_for(Some(OsStr::new("0"))), 27);
+        assert_eq!(budget_shift_for(Some(OsStr::new(""))), 27);
+        assert_eq!(budget_shift_for(Some(OsStr::new("1"))), 30);
+        for source in [
+            COMPACT_ORDERED_SOURCE,
+            LARGE_STAGE_SOURCE,
+            LARGE_SCAN_SOURCE,
+            SOURCE,
+            batch::SOURCE,
+        ] {
+            for line in [
+                "#ifndef BUDGET_SHIFT",
+                "#define BUDGET_SHIFT 27",
+                "static const uint BUDGET = 1u << BUDGET_SHIFT;",
+            ] {
+                assert!(source.contains(line), "missing `{line}` in indirect shader");
+            }
+        }
+        // Full 2^30 budget plus largest single record (2^26) stays below 2^32.
+        assert!((1u64 << budget_shift_for(Some(OsStr::new("1")))) + (1 << 26) < (1u64 << 32));
+    }
+
+    #[test]
+    fn compaction_scratch_growth_and_trim_bounds_are_aligned_and_capped() {
+        assert_eq!(next_scratch_alloc(0, 128, 64 << 10), 64 << 10);
+        assert_eq!(next_scratch_alloc(64 << 10, 80 << 10, 64 << 10), 128 << 10);
+        assert_eq!(next_scratch_alloc(128 << 10, 300 << 10, 64 << 10), 320 << 10);
+        assert_eq!(MAX_KEPT_SCRATCH_BYTES, 4 << 20);
+        assert_eq!(MAX_KEPT_BATCH_CHUNKS, 2);
+        // Empty scratch reset is an idempotent no-op.
+        let mut s = CompactionScratch::default();
+        s.reset();
+        assert_eq!(s.batch_used, 0);
+        assert!(s.args.is_none());
     }
 }

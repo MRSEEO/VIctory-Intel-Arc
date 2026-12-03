@@ -719,6 +719,157 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 return None;
             }
         }
+        // Keep `s_cbranch_execz` around any skipped region containing a natural loop
+        // whose exit depends on `EXEC` or vector results (e.g. `v_readfirstlane` /
+        // `s_and_saveexec` -> `s_cbranch_scc`): entering such a loop with `EXEC == 0`
+        // freezes vector updates while the scalar branch spins to `LOOP_LIMIT`
+        // (4096^2 on nested loops -> GPU TDR). Pure scalar counted loops (even with
+        // inner `if (v_cond)` skips) and `s_cbranch_execnz` per-lane loops terminate
+        // safely under `EXEC == 0` and stay eligible so multi-wave GI shaders lower to Wave32.
+        let inside_nodes: Vec<usize> = (0..n).filter(|&x| inside[x]).collect();
+        // Compute dominators within `inside` rooted at `first` (single entry guaranteed above).
+        let mut dom = vec![vec![false; n]; n];
+        for &x in &inside_nodes {
+            if x == first {
+                dom[x][first] = true;
+            } else {
+                for &y in &inside_nodes {
+                    dom[x][y] = true;
+                }
+            }
+        }
+        let mut dchanged = true;
+        while dchanged {
+            dchanged = false;
+            for &x in &inside_nodes {
+                if x == first {
+                    continue;
+                }
+                let mut new_d = vec![true; n];
+                let mut has_pred = false;
+                for &q in &p.blocks[x].preds {
+                    if inside[q] {
+                        has_pred = true;
+                        for &y in &inside_nodes {
+                            new_d[y] &= dom[q][y];
+                        }
+                    }
+                }
+                if !has_pred {
+                    continue;
+                }
+                for &y in &inside_nodes {
+                    let v = y == x || new_d[y];
+                    if dom[x][y] != v {
+                        dom[x][y] = v;
+                        dchanged = true;
+                    }
+                }
+            }
+        }
+        let mut back_edges: Vec<(usize, usize)> = Vec::new();
+        for &u in &inside_nodes {
+            for h in p.blocks[u].exit.successors() {
+                if inside[h] && dom[u][h] {
+                    back_edges.push((u, h));
+                }
+            }
+        }
+        if !back_edges.is_empty() {
+            let mut def_inst: std::collections::HashMap<Value, &Inst> = Default::default();
+            let mut def_phi: std::collections::HashMap<Value, &Phi> = Default::default();
+            for &x in &inside_nodes {
+                for phi in &p.blocks[x].phis {
+                    def_phi.insert(phi.value, phi);
+                }
+                for inst in &p.blocks[x].insts {
+                    for &(_, v) in &inst.writes {
+                        def_inst.insert(v, inst);
+                    }
+                }
+            }
+            let pure_scalar_cond = |roots: &[Value]| -> bool {
+                let mut seen: std::collections::HashSet<Value> = Default::default();
+                let mut work: Vec<Value> = roots.to_vec();
+                while let Some(v) = work.pop() {
+                    if !seen.insert(v) {
+                        continue;
+                    }
+                    if let Some(phi) = def_phi.get(&v) {
+                        if matches!(phi.reg, Reg::V(_) | Reg::S(EXEC) | Reg::S(127)) {
+                            return false;
+                        }
+                        work.extend_from_slice(&phi.args);
+                    } else if let Some(inst) = def_inst.get(&v) {
+                        let pure = matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
+                            && inst
+                                .reads
+                                .iter()
+                                .chain(&inst.writes)
+                                .all(|(r, _)| !matches!(r, Reg::V(_) | Reg::S(EXEC) | Reg::S(127)));
+                        if !pure {
+                            return false;
+                        }
+                        work.extend(inst.reads.iter().map(|&(_, r)| r));
+                    }
+                }
+                true
+            };
+            // Merge back-edges sharing the same header `h` into one natural loop body.
+            let mut by_header: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+            for (u, h) in back_edges {
+                by_header.entry(h).or_default().push(u);
+            }
+            for (h, latches) in by_header {
+                let mut body = vec![false; n];
+                body[h] = true;
+                let mut lstack = latches;
+                while let Some(x) = lstack.pop() {
+                    if !inside[x] || body[x] {
+                        continue;
+                    }
+                    body[x] = true;
+                    for &q in &p.blocks[x].preds {
+                        if inside[q] && !body[q] {
+                            lstack.push(q);
+                        }
+                    }
+                }
+                let mut has_exit = false;
+                for &x in &inside_nodes {
+                    if !body[x] {
+                        continue;
+                    }
+                    let Exit::Branch { taken, not_taken } = p.blocks[x].exit else {
+                        continue;
+                    };
+                    if body[taken] == body[not_taken] {
+                        continue; // internal `if` branch, does not exit this loop
+                    }
+                    has_exit = true;
+                    let br = p.blocks[x].insts.last()?;
+                    let safe = match br.name() {
+                        // `EXEC == 0` takes `execz` and falls through `execnz`.
+                        "s_cbranch_execz" => !body[taken],
+                        "s_cbranch_execnz" => !body[not_taken],
+                        "s_cbranch_scc0"
+                        | "s_cbranch_scc1"
+                        | "s_cbranch_vccz"
+                        | "s_cbranch_vccnz" => {
+                            let roots: Vec<Value> = br.reads.iter().map(|&(_, v)| v).collect();
+                            pure_scalar_cond(&roots)
+                        }
+                        _ => false,
+                    };
+                    if !safe {
+                        return None;
+                    }
+                }
+                if !has_exit {
+                    return None;
+                }
+            }
+        }
         // the join sees no scalar the region changed
         let join = &p.blocks[target];
         for phi in &join.phis {
@@ -1605,6 +1756,20 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+        // A pure scalar counted loop inside a skip still terminates when `EXEC == 0`,
+        // so `without_skips` can still leave the skip out (needed by multi-wave GI shaders).
+        // body: loop: s_add_u32 s6, s6, 1; s_cmp_lt_u32 s6, s1; s_cbranch_scc1 -3
+        let scalar_loop = skip(&[0x8006_8106, 0xBF0A_0106, 0xBF85_FFFD], &[]);
+        assert_eq!(skips(&scalar_loop), 1);
+        assert_eq!(skips(&without_skips(&scalar_loop, false).expect("left out")), 0);
+        assert_eq!(skips(&without_skips(&scalar_loop, true).expect("left out")), 0);
+        // ... but a loop whose exit depends on `v_readfirstlane` / `EXEC` must keep its
+        // `s_cbranch_execz` guard (else `EXEC == 0` spins to LOOP_LIMIT -> GPU TDR).
+        // body: loop: v_readfirstlane_b32 s6, v1; s_cmp_lg_u32 s6, 0; s_cbranch_scc1 -3
+        let exec_loop = skip(&[0x7E0C_0501, 0xBF07_8006, 0xBF85_FFFD], &[]);
+        assert_eq!(skips(&exec_loop), 1);
+        assert!(without_skips(&exec_loop, false).is_none());
+        assert!(without_skips(&exec_loop, true).is_none());
     }
 
     #[test]

@@ -29,11 +29,16 @@ const DEFAULT_8GB_HARD_MIB: u64 = 7_168;
 const DXGI_DWM_RESERVE: u64 = 256 * MIB;
 /// Default CPU-Visible VRAM write-only dynamic buffer quota on 8 GB cards (256 MiB).
 const DEFAULT_CPU_VISIBLE_VRAM_MIB: u64 = 256;
+/// Default Intel XeSS-SR XMX weight + scratch heap reserve (256 MiB) when
+/// `xessGetProperties` / DXGI delta cannot observe full permanent weights yet.
+#[cfg(feature = "xess")]
+const DEFAULT_XESS_VRAM_RESERVE_MIB: u64 = 256;
 
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 static ADAPTER_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
+static XESS_VRAM_RESERVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static VRAM_PRESSURED: AtomicBool = AtomicBool::new(false);
 static VRAM_CRITICAL: AtomicBool = AtomicBool::new(false);
 static VRAM_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -69,6 +74,36 @@ pub(crate) fn is_8gb_class() -> bool {
     vram > 0 && vram <= CLASS_8GB_MAX
 }
 
+/// Default XeSS-SR VRAM safety reserve in bytes (`256 MiB`).
+#[cfg(feature = "xess")]
+pub(crate) fn default_xess_vram_reserve() -> u64 {
+    DEFAULT_XESS_VRAM_RESERVE_MIB * MIB
+}
+
+/// Optional explicit XeSS VRAM reserve override in bytes (`VICTORY_XESS_VRAM_RESERVE_MB`).
+fn configured_xess_vram_reserve() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_XESS_VRAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb * MIB)
+    })
+}
+
+/// Records the active Intel XeSS VRAM reserve (`xessGetProperties` heaps + DXGI init delta).
+#[cfg(feature = "xess")]
+pub(crate) fn set_xess_vram_reserve(reserve_bytes: u64) {
+    if reserve_bytes > 0 {
+        XESS_VRAM_RESERVE_BYTES.store(reserve_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Effective XeSS VRAM reserve in bytes (`VICTORY_XESS_VRAM_RESERVE_MB` or measured/fallback).
+pub(crate) fn xess_vram_reserve() -> u64 {
+    configured_xess_vram_reserve().unwrap_or_else(|| XESS_VRAM_RESERVE_BYTES.load(Ordering::Relaxed))
+}
+
 /// Optional explicit VRAM ceiling override in bytes (`VICTORY_VRAM_CEILING_MB`).
 fn configured_vram_ceiling() -> Option<u64> {
     static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
@@ -81,16 +116,27 @@ fn configured_vram_ceiling() -> Option<u64> {
     })
 }
 
+/// Whether R1 physical-VRAM drain and pool-slack accounting are enabled
+/// (`VICTORY_VRAM_R1=1` by default; `0` reverts `resource::room` / `let_go_idle`
+/// to the previous formula).
+pub(crate) fn vram_r1_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_R1").is_none_or(|v| v != "0"))
+}
+
 /// Pure helper computing `(soft_ceiling, hard_ceiling)` in bytes for a given
-/// DXGI local budget, dedicated adapter VRAM, and optional explicit override.
+/// DXGI local budget, dedicated adapter VRAM, XeSS reserve, and optional explicit override.
 ///
-/// On 8 GB class GPUs (Win10 DWM + driver reserve):
-/// - Soft ceiling defaults to `6.6 GiB` (`6758 MiB`)
-/// - Hard ceiling defaults to `7.0 GiB` (`7168 MiB`)
-/// - Both are further clamped to `dxgi_budget - 256 MiB` when DXGI reports a budget.
-pub(crate) fn compute_vram_ceilings(
+/// - On `<= 8.5 GiB` GPUs (Arc A580): preserves the `6.6 GiB` / `7.0 GiB` profile
+///   (and `85% / 89%` of `dedicated_vram - xess_reserve` when XeSS is active),
+///   always clamped to `dxgi_budget - 256 MiB`.
+/// - On `> 8.5 GiB` GPUs (Arc B580 12 GB, Arc A770 16 GB): scales dynamically to
+///   `88% / 92%` of `(dedicated_vram - xess_reserve)`, clamped to `dxgi_budget - 256 MiB`
+///   without artificial 7 GiB clamping.
+pub(crate) fn compute_vram_ceilings_for(
     dxgi_budget: u64,
     dedicated_vram: u64,
+    xess_reserve: u64,
     override_bytes: Option<u64>,
 ) -> (u64, u64) {
     let safe_dxgi = if dxgi_budget > 2 * DXGI_DWM_RESERVE {
@@ -98,33 +144,60 @@ pub(crate) fn compute_vram_ceilings(
     } else {
         dxgi_budget
     };
+    let clamp_dxgi = |v: u64| if safe_dxgi > 0 { v.min(safe_dxgi) } else { v };
     if let Some(override_hard) = override_bytes {
-        let hard = if safe_dxgi > 0 { override_hard.min(safe_dxgi) } else { override_hard };
-        let soft = (override_hard / 100).saturating_mul(94);
-        let soft = if safe_dxgi > 0 { soft.min(safe_dxgi) } else { soft };
+        let hard = clamp_dxgi(override_hard);
+        let soft = clamp_dxgi((override_hard / 100).saturating_mul(94));
         return (soft, hard);
     }
+    let avail_vram = dedicated_vram.saturating_sub(xess_reserve);
     if dedicated_vram > 0 && dedicated_vram <= CLASS_8GB_MAX {
-        let soft = DEFAULT_8GB_SOFT_MIB * MIB;
-        let hard = DEFAULT_8GB_HARD_MIB * MIB;
-        if safe_dxgi > 0 {
-            (soft.min(safe_dxgi), hard.min(safe_dxgi))
+        let (soft, hard) = if xess_reserve > 0 {
+            (
+                (avail_vram / 100).saturating_mul(85),
+                (avail_vram / 100).saturating_mul(89),
+            )
         } else {
-            (soft, hard)
-        }
+            (DEFAULT_8GB_SOFT_MIB * MIB, DEFAULT_8GB_HARD_MIB * MIB)
+        };
+        // Keep 8 GB soft ceiling <= 92% of DXGI budget so a ~300 MiB soft-to-hard
+        // cushion stays below DXGI 100% even when Win10 reports a tight ~7000 MiB budget.
+        let soft_dxgi = if dxgi_budget > 0 {
+            soft.min((dxgi_budget / 100).saturating_mul(92))
+        } else {
+            soft
+        };
+        let hard_clamped = clamp_dxgi(hard);
+        (clamp_dxgi(soft_dxgi).min(hard_clamped), hard_clamped)
+    } else if avail_vram > 0 {
+        let soft = (avail_vram / 100).saturating_mul(88);
+        let hard = (avail_vram / 100).saturating_mul(92);
+        (clamp_dxgi(soft), clamp_dxgi(hard))
     } else if safe_dxgi > 0 {
-        // Larger GPUs (> 8.5 GiB): leave 256 MiB DWM headroom, soft at 90%.
+        // Fallback if dedicated VRAM was unavailable: leave 256 MiB DWM headroom, soft at 90%.
         ((safe_dxgi / 100).saturating_mul(90), safe_dxgi)
     } else {
         (DEFAULT_8GB_SOFT_MIB * MIB, DEFAULT_8GB_HARD_MIB * MIB)
     }
 }
 
-/// Effective `(soft_ceiling, hard_ceiling)` in bytes for the active adapter.
+/// Pure helper computing `(soft_ceiling, hard_ceiling)` in bytes without extra XeSS reserve.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn compute_vram_ceilings(
+    dxgi_budget: u64,
+    dedicated_vram: u64,
+    override_bytes: Option<u64>,
+) -> (u64, u64) {
+    compute_vram_ceilings_for(dxgi_budget, dedicated_vram, 0, override_bytes)
+}
+
+/// Effective `(soft_ceiling, hard_ceiling)` in bytes for the active adapter,
+/// dynamically scaling from dedicated VRAM minus active XeSS reserve.
 pub(crate) fn vram_ceilings(dxgi_budget: u64) -> (u64, u64) {
-    compute_vram_ceilings(
+    compute_vram_ceilings_for(
         dxgi_budget,
         ADAPTER_VRAM_BYTES.load(Ordering::Relaxed),
+        xess_vram_reserve(),
         configured_vram_ceiling(),
     )
 }
@@ -133,6 +206,15 @@ pub(crate) fn vram_ceilings(dxgi_budget: u64) -> (u64, u64) {
 pub(crate) fn effective_vram_soft_ceiling(dxgi_budget: u64) -> u64 {
     vram_ceilings(dxgi_budget).0
 }
+
+/// Fallback soft ceiling when DXGI video memory query is unavailable.
+pub(crate) fn fallback_vram_soft_ceiling() -> u64 {
+    effective_vram_soft_ceiling(0)
+}
+
+static CPU_VISIBLE_VRAM_PEAK: AtomicU64 = AtomicU64::new(0);
+static CPU_VISIBLE_VRAM_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static CPU_VISIBLE_VRAM_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// Configured quota for write-only CPU-Visible VRAM buffers (`VICTORY_CPU_VISIBLE_VRAM_MB`,
 /// default `256 MiB` on 8 GB class cards, `512 MiB` on larger cards; `0` disables).
@@ -172,10 +254,12 @@ pub(crate) fn reserve_cpu_visible_vram(bytes: u64, video_memory: Option<[u64; 4]
         }
     }
     let prev = CPU_VISIBLE_VRAM_BYTES.fetch_add(bytes, Ordering::Relaxed);
-    if prev.saturating_add(bytes) > quota {
+    let new_used = prev.saturating_add(bytes);
+    if new_used > quota {
         CPU_VISIBLE_VRAM_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         return false;
     }
+    CPU_VISIBLE_VRAM_PEAK.fetch_max(new_used, Ordering::Relaxed);
     true
 }
 
@@ -184,6 +268,24 @@ pub(crate) fn release_cpu_visible_vram(bytes: u64) {
     let _ = CPU_VISIBLE_VRAM_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_sub(bytes))
     });
+}
+
+pub(crate) fn note_cpu_visible_vram_alloc() {
+    CPU_VISIBLE_VRAM_ALLOCS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_cpu_visible_vram_fallback() {
+    CPU_VISIBLE_VRAM_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(live_bytes, peak_bytes, alloc_count, fallback_count)` for CPU-Visible VRAM.
+pub(crate) fn cpu_visible_vram_stats() -> (u64, u64, u64, u64) {
+    (
+        CPU_VISIBLE_VRAM_BYTES.load(Ordering::Relaxed),
+        CPU_VISIBLE_VRAM_PEAK.load(Ordering::Relaxed),
+        CPU_VISIBLE_VRAM_ALLOCS.load(Ordering::Relaxed),
+        CPU_VISIBLE_VRAM_FALLBACKS.load(Ordering::Relaxed),
+    )
 }
 
 /// Called on any D3D12 resource/heap allocation error to trigger a 500 ms upload backoff on OOM.
@@ -249,11 +351,15 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
+    allow_staging_growth_with_pending(bake, 0)
+}
+
+pub(crate) fn allow_staging_growth_with_pending(bake: bool, pending: u64) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve(sample_commit(now).saturating_sub(pending), bake)
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -269,47 +375,70 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
-fn next_vram_pressure(was: bool, used: u64, soft_ceiling: u64, hard_ceiling: u64) -> (bool, bool) {
+/// Computes `(vram_pressured, vram_critical)` with hysteresis against BOTH
+/// physical DXGI Dedicated usage (`raw_used`, which includes committed pool/tile
+/// heaps and XeSS weights) and pool-slack-adjusted `accounted` usage so fragmented
+/// heap slack can never hide a real DXGI overflow while avoiding eviction churn.
+fn next_vram_pressure(
+    was_pressured: bool,
+    was_critical: bool,
+    raw_used: u64,
+    accounted: u64,
+    soft_ceiling: u64,
+    hard_ceiling: u64,
+) -> (bool, bool) {
     if soft_ceiling == 0 || hard_ceiling == 0 {
         return (false, false);
     }
-    let critical = used >= hard_ceiling;
+    let critical = if was_critical {
+        raw_used >= soft_ceiling || accounted >= soft_ceiling
+    } else {
+        raw_used >= hard_ceiling || accounted >= hard_ceiling
+    };
     let enter = (soft_ceiling / 100).saturating_mul(92);
     let leave = (soft_ceiling / 100).saturating_mul(84);
-    let pressured = if was { used >= leave } else { used >= enter } || critical;
+    let pressured = critical
+        || if was_pressured {
+            raw_used >= enter || accounted >= leave
+        } else {
+            raw_used >= soft_ceiling || accounted >= enter
+        };
     (pressured, critical)
 }
 
 /// Idle eviction policy `(idle_ms, max_evict_bytes)` calibrated for 8 GB VRAM
 /// (`6.6 GiB` soft / `7.0 GiB` hard) vs larger cards.
-pub(crate) fn vram_keep_for(
+pub(crate) fn vram_keep_for_with_xess(
     dxgi_budget: u64,
     used: u64,
     dedicated_vram: u64,
+    xess_reserve: u64,
     override_bytes: Option<u64>,
 ) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const KEPT_8GB_MS: u64 = 60_000;
+    const GENTLE_8GB_MS: u64 = 15_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
-    const CRITICAL_MS: u64 = 1_000;
 
-    let (soft, hard) = compute_vram_ceilings(dxgi_budget, dedicated_vram, override_bytes);
+    let (soft, hard) =
+        compute_vram_ceilings_for(dxgi_budget, dedicated_vram, xess_reserve, override_bytes);
     if soft == 0 || hard == 0 {
         return (IDLE_MS, u64::MAX);
     }
     if dedicated_vram > 0 && dedicated_vram <= CLASS_8GB_MAX {
-        // 8 GB Arc A580: keep residency strictly below 6.6 / 7.0 GiB so VidMm never spills over PCIe.
-        let warn_line = (soft / 100).saturating_mul(85); // ~5.6 GiB
-        let target_line = (soft / 100).saturating_mul(80); // ~5.3 GiB
+        // 8 GB Arc A580: avoid premature idle churn below 95% of `soft` (~6.27 GiB)
+        // where tile/pool heaps cannot collapse, then ramp eviction cleanly at soft/hard.
+        let warn_line = (soft / 100).saturating_mul(95);
+        let target_line = (soft / 100).saturating_mul(90);
         if used < warn_line {
             (KEPT_8GB_MS, u64::MAX)
         } else if used < soft {
-            (IDLE_MS, used.saturating_sub(target_line))
+            (GENTLE_8GB_MS, used.saturating_sub(target_line))
         } else if used < hard {
-            (SHORT_MS, used.saturating_sub(target_line))
+            (IDLE_MS, used.saturating_sub(target_line))
         } else {
-            (CRITICAL_MS, used.saturating_sub(target_line))
+            (SHORT_MS, used.saturating_sub(target_line))
         }
     } else {
         let share = |percent: u64| hard / 100 * percent;
@@ -323,29 +452,205 @@ pub(crate) fn vram_keep_for(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn vram_keep_for(
+    dxgi_budget: u64,
+    used: u64,
+    dedicated_vram: u64,
+    override_bytes: Option<u64>,
+) -> (u64, u64) {
+    vram_keep_for_with_xess(dxgi_budget, used, dedicated_vram, 0, override_bytes)
+}
+
 pub(crate) fn vram_keep(dxgi_budget: u64, used: u64) -> (u64, u64) {
-    vram_keep_for(
+    vram_keep_for_with_xess(
         dxgi_budget,
         used,
         ADAPTER_VRAM_BYTES.load(Ordering::Relaxed),
+        xess_vram_reserve(),
         configured_vram_ceiling(),
     )
+}
+
+/// Eviction plan for title-filled host textures under the R1 physical-VRAM policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrainPlan {
+    pub(crate) idle_ms: u64,
+    pub(crate) target_bytes: u64,
+    pub(crate) drain: bool,
+    pub(crate) empties_only: bool,
+}
+
+/// Candidate idle host texture evaluated by [`drain_order`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrainCandidate {
+    pub(crate) at: usize,
+    pub(crate) block: Option<usize>,
+    pub(crate) bytes: u64,
+    pub(crate) idle_ticks: u64,
+}
+
+/// Pure R1 drain planner against physical DXGI `physical_used` and `(soft, hard)`
+/// ceilings (which already incorporate `xess_reserve`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_plan_for(
+    dxgi_budget: u64,
+    physical_used: u64,
+    kept: u64,
+    usable_free: u64,
+    pending_reclaim: u64,
+    sparse_holes: u64,
+    sparse_threshold: u64,
+    dedicated_vram: u64,
+    xess_reserve: u64,
+    override_bytes: Option<u64>,
+) -> DrainPlan {
+    let (soft, hard) =
+        compute_vram_ceilings_for(dxgi_budget, dedicated_vram, xess_reserve, override_bytes);
+    let wanted = physical_used.saturating_add(kept);
+    if soft > 0 && wanted > soft {
+        let idle_ms = if physical_used >= hard { 1_000 } else { 2_500 };
+        let target_bytes = (wanted - soft).saturating_sub(pending_reclaim);
+        return DrainPlan {
+            idle_ms,
+            target_bytes,
+            drain: true,
+            empties_only: false,
+        };
+    }
+    if soft > 0
+        && physical_used <= soft
+        && u128::from(physical_used) * 100 >= u128::from(soft) * 80
+        && sparse_holes >= sparse_threshold
+    {
+        return DrainPlan {
+            idle_ms: 5_000,
+            target_bytes: (sparse_holes / 2).min(64 << 20),
+            drain: true,
+            empties_only: true,
+        };
+    }
+    let (idle_ms, target_bytes) = vram_keep_for_with_xess(
+        dxgi_budget,
+        physical_used.saturating_sub(usable_free).saturating_add(kept),
+        dedicated_vram,
+        xess_reserve,
+        override_bytes,
+    );
+    DrainPlan {
+        idle_ms,
+        target_bytes,
+        drain: false,
+        empties_only: false,
+    }
+}
+
+/// Active-adapter wrapper for [`drain_plan_for`].
+pub(crate) fn drain_plan(
+    dxgi_budget: u64,
+    physical_used: u64,
+    kept: u64,
+    usable_free: u64,
+    pending_reclaim: u64,
+    sparse_holes: u64,
+) -> DrainPlan {
+    let dedicated = ADAPTER_VRAM_BYTES.load(Ordering::Relaxed);
+    let sparse_threshold = if dedicated > 0 && dedicated <= CLASS_8GB_MAX {
+        64 * MIB
+    } else {
+        256 * MIB
+    };
+    drain_plan_for(
+        dxgi_budget,
+        physical_used,
+        kept,
+        usable_free,
+        pending_reclaim,
+        sparse_holes,
+        sparse_threshold,
+        dedicated,
+        xess_vram_reserve(),
+        configured_vram_ceiling(),
+    )
+}
+
+/// Orders drain candidates across size-tiered blocks (`block_sizes`), returning
+/// `(at, credit_bytes)` pairs:
+/// - Priority 0: candidates that empty an entire pool block `b`, ordered by
+///   `(live_by_block[b], b, Reverse(idle_ticks))`; credit is each candidate's
+///   proportional share of `block_sizes[b]` (at least `c.bytes`).
+/// - Priority 1: non-pooled (`block == None`), ordered by `Reverse(idle_ticks)`;
+///   credit is `c.bytes`.
+/// - Priority 2: remaining pooled candidates, ordered by block occupancy in
+///   eighths `(live_by_block[b] * 8 / block_sizes[b].max(1))` ascending then
+///   `Reverse(idle_ticks)`; credit is `c.bytes`.
+///
+/// When `empties_only` is true, only Priority 0 candidates are returned.
+pub(crate) fn drain_order(
+    candidates: &[DrainCandidate],
+    live_by_block: &[u64],
+    block_sizes: &[u64],
+    empties_only: bool,
+) -> Vec<(usize, u64)> {
+    use std::cmp::Reverse;
+
+    let mut evictable = vec![0u64; live_by_block.len()];
+    for c in candidates {
+        if let Some(b) = c.block
+            && let Some(sum) = evictable.get_mut(b)
+        {
+            *sum = sum.saturating_add(c.bytes);
+        }
+    }
+    let empties = |b: usize| {
+        live_by_block
+            .get(b)
+            .is_some_and(|&live| live > 0 && evictable.get(b).is_some_and(|&ev| ev >= live))
+    };
+
+    let mut keyed: Vec<((u8, u64, usize, Reverse<u64>), usize, u64)> = candidates
+        .iter()
+        .filter_map(|c| match c.block {
+            Some(b) if empties(b) => {
+                let live = live_by_block[b];
+                let block_size = block_sizes.get(b).copied().unwrap_or(0);
+                let credit = ((u128::from(c.bytes) * u128::from(block_size)) / u128::from(live))
+                    .max(u128::from(c.bytes))
+                    .min(u128::from(u64::MAX)) as u64;
+                Some(((0, live, b, Reverse(c.idle_ticks)), c.at, credit))
+            }
+            None if !empties_only => Some(((1, 0, 0, Reverse(c.idle_ticks)), c.at, c.bytes)),
+            Some(b) if !empties_only => {
+                let live = live_by_block.get(b).copied().unwrap_or(0);
+                let block_size = block_sizes.get(b).copied().unwrap_or(0).max(1);
+                let eighths = live.saturating_mul(8) / block_size;
+                Some(((2, eighths, 0, Reverse(c.idle_ticks)), c.at, c.bytes))
+            }
+            _ => None,
+        })
+        .collect();
+    keyed.sort_by_key(|item| item.0);
+    keyed.into_iter().map(|(_, at, credit)| (at, credit)).collect()
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh(video_memory: Option<[u64; 4]>) {
     if let Some([dxgi_budget, used, ..]) = video_memory {
         let (soft, hard) = vram_ceilings(dxgi_budget);
-        // Subtract immediately reusable free texture-pool space, matching
-        // `resource::room()` so `vram_critical()` and `room()` never deadlock
-        // in opposite states.
-        let accounted = used.saturating_sub(crate::pool::texture_room());
-        VRAM_HEADROOM.store(hard.saturating_sub(accounted), Ordering::Relaxed);
+        // Subtract capped reusable texture-pool and tile-heap credit, while passing
+        // physical DXGI `used` into `next_vram_pressure` so fragmented pool/tile heaps
+        // can never mask real Dedicated VRAM overflow past `hard`.
+        let accounted = used
+            .saturating_sub(crate::pool::texture_room())
+            .saturating_sub(crate::tiles::free_bytes());
+        VRAM_HEADROOM.store(hard.saturating_sub(used), Ordering::Relaxed);
         let was_vram = vram_pressured();
-        let (now_pressured, now_critical) = next_vram_pressure(was_vram, accounted, soft, hard);
+        let was_critical = vram_critical();
+        let (now_pressured, now_critical) =
+            next_vram_pressure(was_vram, was_critical, used, accounted, soft, hard);
         VRAM_CRITICAL.store(now_critical, Ordering::Relaxed);
-        if now_pressured != was_vram {
-            VRAM_PRESSURED.store(now_pressured, Ordering::Relaxed);
+        VRAM_PRESSURED.store(now_pressured, Ordering::Relaxed);
+        if now_pressured != was_vram || now_critical != was_critical {
             if now_pressured {
                 tracing::warn!(
                     frame = crate::frame::current(),
@@ -354,8 +659,16 @@ pub(crate) fn refresh(video_memory: Option<[u64; 4]>) {
                     dxgi_budget_mib = dxgi_budget >> 20,
                     soft_ceiling_mib = soft >> 20,
                     hard_ceiling_mib = hard >> 20,
+                    xess_reserve_mib = xess_vram_reserve() >> 20,
+                    pool_committed_mib = crate::pool::committed_bytes() >> 20,
+                    pool_held_mib = crate::pool::held_bytes() >> 20,
+                    tile_heaps_mib = crate::tiles::pool_heap_bytes() >> 20,
+                    tile_given_mib = crate::tiles::given_total() >> 20,
                     cpu_visible_vram_mib = cpu_visible_vram_used() >> 20,
-                    game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                    game_filled_gpu_texture_mib = crate::resource::KINDS[1]
+                        .load(Ordering::Relaxed)
+                        .saturating_add(crate::tiles::given_total())
+                        >> 20,
                     critical = now_critical,
                     "local VRAM pressure: throttling texture prefetch and reclaiming idle blocks"
                 );
@@ -386,7 +699,10 @@ pub(crate) fn refresh(video_memory: Option<[u64; 4]>) {
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
-                game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                game_filled_gpu_texture_mib = crate::resource::KINDS[1]
+                    .load(Ordering::Relaxed)
+                    .saturating_add(crate::tiles::given_total())
+                    >> 20,
                 "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
@@ -421,6 +737,15 @@ pub(crate) fn vram_critical() -> bool {
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+}
+
+/// Opt-in (`KLBF_EMERGENCY_RECLAIM=1`, off by default) emergency memory pressure
+/// signal: triggers when free OS commit drops under 2.5 GiB or shared GPU
+/// memory reaches 88% of its DXGI budget.
+pub(crate) fn emergency_pressure(shared: Option<(u64, u64)>) -> bool {
+    let shared_full = shared
+        .is_some_and(|(budget, used)| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 88);
+    sample_commit(crate::host::coarse_ms()) < 2560 * MIB || shared_full
 }
 
 /// Effective idle timeout (ms) for host-RAM caches (staging buffers, loose
@@ -504,20 +829,22 @@ mod tests {
     #[test]
     fn arc_a580_8gb_ceilings_clamp_to_6_6_and_7_0_gib_minus_dwm_reserve() {
         // Typical Win10 Arc A580: 8192 MiB dedicated, 7329 MiB DXGI budget.
+        // Soft stays <= 92% of DXGI budget (6742 MiB); hard clamps to DXGI - 256 MiB (7073 MiB).
         let (soft, hard) = compute_vram_ceilings(7329 * MIB, 8192 * MIB, None);
-        assert_eq!(soft, 6758 * MIB);
-        // 7329 - 256 = 7073 MiB < 7168 MiB -> clamped to DXGI - 256 MiB!
+        assert_eq!(soft, (7329 * MIB / 100) * 92);
         assert_eq!(hard, (7329 - 256) * MIB);
 
-        // When DXGI budget is generous (e.g. 7600 MiB), hard ceiling stays at 7.0 GiB (7168 MiB).
+        // When DXGI budget is generous (e.g. 7600 MiB), soft=6758 MiB and hard=7168 MiB.
         let (soft2, hard2) = compute_vram_ceilings(7600 * MIB, 8192 * MIB, None);
         assert_eq!(soft2, 6758 * MIB);
         assert_eq!(hard2, 7168 * MIB);
 
-        // When DXGI budget is tight (e.g. 6800 MiB), both soft and hard clamp to 6800 - 256 = 6544 MiB.
+        // When DXGI budget is tight (e.g. 6800 MiB), soft caps at 92% (6256 MiB) while hard
+        // stays at 6800 - 256 = 6544 MiB, preserving a ~288 MiB soft-to-hard hysteresis band.
         let (soft3, hard3) = compute_vram_ceilings(6800 * MIB, 8192 * MIB, None);
-        assert_eq!(soft3, (6800 - 256) * MIB);
+        assert_eq!(soft3, (6800 * MIB / 100) * 92);
         assert_eq!(hard3, (6800 - 256) * MIB);
+        assert!(soft3 < hard3);
 
         // Explicit override still respects DXGI - 256 MiB safety margin.
         let (soft4, hard4) = compute_vram_ceilings(7329 * MIB, 8192 * MIB, Some(6400 * MIB));
@@ -532,21 +859,49 @@ mod tests {
     }
 
     #[test]
+    fn raw_vram_overflow_triggers_critical_despite_pool_slack_with_hysteresis() {
+        // Live A580 telemetry scenario: 8098 MiB VRAM, 7000 MiB DXGI budget, 256 MiB XeSS.
+        let (soft, hard) = compute_vram_ceilings_for(7000 * MIB, 8098 * MIB, 256 * MIB, None);
+        assert_eq!(soft, (7000 * MIB / 100) * 92); // 6440 MiB (92.0%)
+        assert_eq!(hard, (7000 - 256) * MIB); // 6744 MiB (96.3%)
+
+        // Even if fragmented pool/tile slack lowers `accounted` to 6360 MiB, physical DXGI
+        // `raw_used = 7229 MiB >= hard` MUST trip `critical = true`!
+        let (p1, c1) = next_vram_pressure(false, false, 7229 * MIB, 6360 * MIB, soft, hard);
+        assert!(p1 && c1);
+
+        // While dropping back down through the hysteresis band (6550 MiB, between soft & hard),
+        // `critical` stays latched until raw_used clears below `soft` (6440 MiB).
+        let (p2, c2) = next_vram_pressure(true, true, 6550 * MIB, 6450 * MIB, soft, hard);
+        assert!(p2 && c2);
+
+        // Once sparse heaps collapse and `raw_used` drops below `soft` (6350 MiB), `critical`
+        // clears cleanly and does NOT re-trigger until `raw_used >= hard` (6744 MiB).
+        let (p3, c3) = next_vram_pressure(true, true, 6350 * MIB, 6250 * MIB, soft, hard);
+        assert!(p3 && !c3);
+        let (p4, c4) = next_vram_pressure(true, false, 6600 * MIB, 6500 * MIB, soft, hard);
+        assert!(p4 && !c4, "must not re-enter critical inside hysteresis band");
+    }
+
+    #[test]
     fn arc_a580_vram_keep_evicts_aggressively_past_soft_and_hard_ceilings() {
         let budget = 7500 * MIB;
         let vram = 8192 * MIB;
-        // Below 85% of 6.6 GiB (~5.6 GiB): retain 60 s.
+        // Below 95% of 6.6 GiB (~6.27 GiB): retain 60 s (no premature 5 s churn cliff).
         assert_eq!(vram_keep_for(budget, 5000 * MIB, vram, None), (60_000, u64::MAX));
-        // Between 5.75 GiB and 6.6 GiB: 5 s idle eviction.
-        let (ms_mid, bytes_mid) = vram_keep_for(budget, 6200 * MIB, vram, None);
-        assert_eq!(ms_mid, 5_000);
+        assert_eq!(vram_keep_for(budget, 6200 * MIB, vram, None), (60_000, u64::MAX));
+        // Between 95% of soft (~6.27 GiB) and soft (6.6 GiB): 15 s gentle reclaim.
+        let (ms_mid, bytes_mid) = vram_keep_for(budget, 6500 * MIB, vram, None);
+        assert_eq!(ms_mid, 15_000);
         assert!(bytes_mid > 0);
-        // Between 6.6 GiB and 7.0 GiB: 1.5 s eviction.
-        let (ms_high, _) = vram_keep_for(budget, 6900 * MIB, vram, None);
-        assert_eq!(ms_high, 1_500);
-        // At/above 7.0 GiB hard ceiling: 1.0 s critical eviction.
-        let (ms_crit, _) = vram_keep_for(budget, 7200 * MIB, vram, None);
-        assert_eq!(ms_crit, 1_000);
+        // Between soft (6.6 GiB) and hard (7.0 GiB): 5 s idle eviction.
+        let (ms_high, bytes_high) = vram_keep_for(budget, 6900 * MIB, vram, None);
+        assert_eq!(ms_high, 5_000);
+        assert!(bytes_high > 0);
+        // At/above 7.0 GiB hard ceiling: 1.5 s critical eviction.
+        let (ms_crit, bytes_crit) = vram_keep_for(budget, 7200 * MIB, vram, None);
+        assert_eq!(ms_crit, 1_500);
+        assert!(bytes_crit > 0);
     }
 
     #[test]
@@ -567,8 +922,231 @@ mod tests {
         release_cpu_visible_vram(64 * MIB);
         assert_eq!(cpu_visible_vram_used(), 0);
 
+        note_cpu_visible_vram_alloc();
+        note_cpu_visible_vram_fallback();
+        let (live, peak, allocs, fallbacks) = cpu_visible_vram_stats();
+        assert_eq!(live, 0);
+        assert!(peak >= 64 * MIB);
+        assert!(allocs >= 1);
+        assert!(fallbacks >= 1);
+
         ADAPTER_VRAM_BYTES.store(prev_vram, Ordering::Relaxed);
         CPU_VISIBLE_VRAM_BYTES.store(prev_used, Ordering::Relaxed);
         VRAM_CRITICAL.store(prev_crit, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn dynamic_vram_ceilings_account_for_xess_and_do_not_clamp_12_to_16gb_cards() {
+        // 8 GB Arc A580 with 256 MiB XeSS reserve keeps ~6.6 GiB / ~6.9 GiB target.
+        let (soft_8g, hard_8g) =
+            compute_vram_ceilings_for(7600 * MIB, 8192 * MIB, 256 * MIB, None);
+        assert_eq!(soft_8g, (7936 * MIB / 100) * 85); // 6745 MiB (~6.59 GiB)
+        assert_eq!(hard_8g, (7936 * MIB / 100) * 89); // 7063 MiB (~6.90 GiB)
+
+        // 12 GB Arc B580 (12288 MiB dedicated, ~11400 MiB DXGI budget, 256 MiB XeSS):
+        // scales dynamically well past 7 GiB instead of artificial 8 GB clamping.
+        let (soft_12g, hard_12g) =
+            compute_vram_ceilings_for(11_400 * MIB, 12_288 * MIB, 256 * MIB, None);
+        assert_eq!(soft_12g, (12_032 * MIB / 100) * 88); // ~10.34 GiB
+        assert_eq!(hard_12g, (12_032 * MIB / 100) * 92); // ~10.81 GiB
+        assert!(hard_12g > 10 * GIB && hard_12g <= (11_400 - 256) * MIB);
+
+        // 16 GB Arc A770 (16384 MiB dedicated, ~15400 MiB DXGI budget, 320 MiB XeSS):
+        let (soft_16g, hard_16g) =
+            compute_vram_ceilings_for(15_400 * MIB, 16_384 * MIB, 320 * MIB, None);
+        assert_eq!(soft_16g, (16_064 * MIB / 100) * 88); // ~13.80 GiB
+        assert_eq!(hard_16g, (16_064 * MIB / 100) * 92); // ~14.43 GiB
+        assert!(hard_16g > 14 * GIB && hard_16g <= (15_400 - 256) * MIB);
+    }
+
+    #[test]
+    fn emergency_pressure_checks_shared_gpu_memory_and_commit() {
+        assert!(emergency_pressure(Some((4096 * MIB, 3605 * MIB)))); // >= 88%
+        assert!(emergency_pressure(Some((1000 * MIB, 880 * MIB)))); // exact 88%
+        let _ = emergency_pressure(Some((16_384 * MIB, 1024 * MIB)));
+    }
+
+    #[test]
+    fn r1_drain_plan_triggers_above_soft_ignoring_sparse_holes_and_subtracts_only_pending() {
+        let budget = 7600 * MIB;
+        let dedicated = 8192 * MIB;
+        let xess = 256 * MIB;
+        let (soft, hard) = compute_vram_ceilings_for(budget, dedicated, xess, None);
+
+        // Above `soft` with huge sparse holes (2 GiB) and usable_free (512 MiB):
+        // physical drain MUST still activate, ignore holes, subtract ONLY `pending_reclaim`,
+        // and NOT double-subtract `xess`.
+        let physical_used = soft + 300 * MIB;
+        let kept = 100 * MIB;
+        let pending = 150 * MIB;
+        let plan = drain_plan_for(
+            budget,
+            physical_used,
+            kept,
+            512 * MIB,
+            pending,
+            2048 * MIB,
+            64 * MIB,
+            dedicated,
+            xess,
+            None,
+        );
+        assert_eq!(
+            plan,
+            DrainPlan {
+                idle_ms: 2_500,
+                target_bytes: 250 * MIB,
+                drain: true,
+                empties_only: false,
+            }
+        );
+
+        // When pending_reclaim already covers `wanted - soft`, target_bytes clamps to 0.
+        let covered = drain_plan_for(
+            budget,
+            physical_used,
+            kept,
+            0,
+            500 * MIB,
+            0,
+            64 * MIB,
+            dedicated,
+            xess,
+            None,
+        );
+        assert_eq!(
+            covered,
+            DrainPlan {
+                idle_ms: 2_500,
+                target_bytes: 0,
+                drain: true,
+                empties_only: false,
+            }
+        );
+
+        // At/above `hard`, idle_ms drops to 1_000 ms.
+        let crit = drain_plan_for(
+            budget,
+            hard + 50 * MIB,
+            0,
+            512 * MIB,
+            20 * MIB,
+            1024 * MIB,
+            64 * MIB,
+            dedicated,
+            xess,
+            None,
+        );
+        assert_eq!(crit.idle_ms, 1_000);
+        assert!(crit.drain && !crit.empties_only);
+        assert_eq!(crit.target_bytes, (hard + 50 * MIB - soft) - 20 * MIB);
+
+        // Between 80% and 100% of `soft` with high sparse holes >= threshold: empties_only activates.
+        let eighty_five = (soft / 100) * 85;
+        let evac = drain_plan_for(
+            budget,
+            eighty_five,
+            0,
+            0,
+            0,
+            100 * MIB,
+            64 * MIB,
+            dedicated,
+            xess,
+            None,
+        );
+        assert_eq!(
+            evac,
+            DrainPlan {
+                idle_ms: 5_000,
+                target_bytes: 50 * MIB,
+                drain: true,
+                empties_only: true,
+            }
+        );
+        let evac_capped = drain_plan_for(
+            budget,
+            eighty_five,
+            0,
+            0,
+            0,
+            200 * MIB,
+            64 * MIB,
+            dedicated,
+            xess,
+            None,
+        );
+        assert_eq!(evac_capped.target_bytes, 64 * MIB);
+
+        // Below 80% of `soft` or sparse_holes < threshold: falls back to non-drain keep plan.
+        let low = drain_plan_for(
+            budget,
+            (soft / 100) * 79,
+            0,
+            0,
+            0,
+            200 * MIB,
+            64 * MIB,
+            dedicated,
+            xess,
+            None,
+        );
+        assert!(!low.drain && !low.empties_only);
+        let few_holes = drain_plan_for(
+            budget,
+            eighty_five,
+            0,
+            0,
+            0,
+            60 * MIB,
+            64 * MIB,
+            dedicated,
+            xess,
+            None,
+        );
+        assert!(!few_holes.drain && !few_holes.empties_only);
+    }
+
+    #[test]
+    fn r1_drain_order_handles_mixed_size_tiers_whole_blocks_standalone_and_sparsest() {
+        let block_sizes = [4 * MIB, 16 * MIB, 4 * MIB, 16 * MIB];
+        // Block 0 (4 MiB): 1 MiB live, both 512 KiB candidates -> empties!
+        // Block 1 (16 MiB): 2 MiB live, single 2 MiB candidate -> empties!
+        // Block 2 (4 MiB): 2 MiB live (4/8 full), 1 MiB candidate -> partial.
+        // Block 3 (16 MiB): 3 MiB live (1/8 full), 1 MiB candidate -> partial, sparser than Block 2!
+        let live_by_block = [MIB, 2 * MIB, 2 * MIB, 3 * MIB];
+        let c = |at, block, bytes, idle_ticks| DrainCandidate {
+            at,
+            block,
+            bytes,
+            idle_ticks,
+        };
+        let candidates = [
+            c(1, Some(0), 512 << 10, 10),
+            c(2, Some(0), 512 << 10, 20),
+            c(3, Some(1), 2 * MIB, 5),
+            c(4, None, 4 * MIB, 5),
+            c(5, None, 2 * MIB, 30),
+            c(6, Some(2), MIB, 100),
+            c(7, Some(3), MIB, 50),
+        ];
+
+        let order = drain_order(&candidates, &live_by_block, &block_sizes, false);
+        let ats: Vec<usize> = order.iter().map(|&(at, _)| at).collect();
+        // Priority 0: Block 0 (1 MiB live, older first: 2 then 1), Block 1 (2 MiB live: 3);
+        // Priority 1: standalone older first (5 then 4);
+        // Priority 2: sparsest in eighths (Block 3 at 1/8 = 7, then Block 2 at 4/8 = 6).
+        assert_eq!(ats, [2, 1, 3, 5, 4, 7, 6]);
+        // Whole-block collapse credits proportional share of each tier's block size.
+        assert_eq!(order[0].1, 2 * MIB);
+        assert_eq!(order[1].1, 2 * MIB);
+        assert_eq!(order[2].1, 16 * MIB);
+        assert_eq!(order[3].1, 2 * MIB);
+        assert_eq!(order[4].1, 4 * MIB);
+        assert_eq!(order[5].1, MIB);
+        assert_eq!(order[6].1, MIB);
+
+        let empties = drain_order(&candidates, &live_by_block, &block_sizes, true);
+        assert_eq!(empties, [(2, 2 * MIB), (1, 2 * MIB), (3, 16 * MIB)]);
     }
 }

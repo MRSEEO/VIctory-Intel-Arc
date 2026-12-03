@@ -18,16 +18,24 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::{Clamp, uav_barrier};
 use crate::host::transition;
 
+/// Synthetic batch job kind for split indirect dispatches (`USER_GROUP_BASE`,
+/// 2 parts of up to 65,535 groups in X: 24 B args in one 32 B `SLOT`, 2×4 B
+/// per-part `0/1` counts in one 8 B `COUNT_SLOT`).
+pub(crate) const KIND_SPLIT_DISPATCH: u32 = 3;
+
 /// Maximum jobs compacted by one batch pass.
 pub(crate) const JOBS: u32 = 256;
 /// Byte size of the upload job table: 16-byte header (count + pad) + `JOBS * 16`.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
-/// Byte stride of each clamped argument slot in `batch_args` (`>= max min_stride = 20`).
+/// Byte stride of each clamped argument slot in `batch_args` (`>= max(20, 2 * 12)`).
 pub(crate) const SLOT: u32 = 32;
+/// Byte stride of each count slot in `batch_counts` (1 count for single-record
+/// jobs at `+0`, 2 per-part counts at `+0` and `+4` for [`KIND_SPLIT_DISPATCH`]).
+pub(crate) const COUNT_SLOT: u32 = 8;
 /// Maximum distinct source argument buffers bound per batch pass.
 pub(crate) const SOURCES: usize = 4;
 /// Maximum batches per device-local scratch chunk (`16 * 256 * 32 = 128 KiB` args,
-/// `16 * 256 * 4 = 16 KiB` counts).
+/// `16 * 256 * 8 = 32 KiB` counts).
 pub(crate) const BATCHES: u32 = 16;
 /// Maximum deduplicated executions charged by one job (fits 32-bit cost * times).
 pub(crate) const TIMES: u32 = 31;
@@ -47,7 +55,10 @@ ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer dst_counts : register(u1);
 RWByteAddressBuffer budget : register(u2);
-static const uint BUDGET = 1u << 27;
+#ifndef BUDGET_SHIFT
+#define BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << BUDGET_SHIFT;
 static const uint MOST_DRAW = 1u << 23;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
@@ -105,6 +116,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = g.z;
             non_empty = (g.x > 0u && g.y > 0u && g.z > 0u);
             cost = non_empty ? (g.x * g.y * g.z * 64u) : 0u;
+        } else if (kind == 3u) {
+            // Split dispatch (`USER_GROUP_BASE`, 2 parts of up to 65,535 groups in X):
+            // matches `COMPACT_ORDERED_SOURCE` `IN_PARTS` clamping and per-part counts.
+            uint3 asked3 = uint3(record[0], record[1], record[2]);
+            uint3 g = min(asked3, uint3(65535u, 65535u, 65535u));
+            if (g.y <= 1u && g.z <= 1u && asked3.x <= 2u * 65535u) {
+                g.x = asked3.x;
+            }
+            if ((g.y != 0u && g.x > GROUPS / g.y) || (g.z != 0u && g.x * g.y > GROUPS / g.z)) {
+                g = uint3(0u, 0u, 0u);
+            }
+            record[0] = g.x;
+            record[1] = g.y;
+            record[2] = g.z;
+            non_empty = (g.x > 0u && g.y > 0u && g.z > 0u);
+            cost = non_empty ? (g.x * g.y * g.z * 64u) : 0u;
         } else {
             // Unfilled mesh dispatch slots hold all-ones (0xFFFFFFFF): reject
             // > 65535 groups to empty so the GPU never launches 65,535 garbage
@@ -115,19 +142,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0u;
             }
             asked = record[0];
-            uint3 g = uint3(record[0], min(record[1], 1u), min(record[2], 1u));
+            // Console DispatchMesh indirect args are 1D (`X` only; e.g. `CS_CalcChunkOffsets` writes `(X, 0, 0, 0)`).
+            uint3 g = (record[0] > 0u)
+                ? uint3(record[0], 1u, 1u)
+                : uint3(0u, min(record[1], 1u), min(record[2], 1u));
             record[0] = g.x;
             record[1] = g.y;
             record[2] = g.z;
-            non_empty = (g.x > 0u && g.y > 0u && g.z > 0u);
-            cost = non_empty ? (g.x * g.y * g.z * 128u) : 0u;
+            non_empty = (g.x > 0u);
+            cost = non_empty ? (g.x * 128u) : 0u;
         }
         uint times = max(job.x >> 16u, 1u);
         cost = (cost > 0u && times > BUDGET / cost) ? (BUDGET + 1u) : (cost * times);
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2u && asked > 0u) {
+    if (active && kind == 10u && asked > 0u) {
         uint was;
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
@@ -176,6 +206,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool live = non_empty && (fits[gi] != 0u);
+    if (kind == 3u) {
+        uint3 g = live ? uint3(record[0], record[1], record[2]) : uint3(0u, 0u, 0u);
+        for (uint part = 0u; part < 2u; part++) {
+            uint before_x = part * 65535u;
+            uint px = g.x > before_x ? min(g.x - before_x, 65535u) : 0u;
+            dst_args.Store3(job.z + part * 12u, uint3(px, g.y, g.z));
+            bool part_live = (px > 0u && g.y > 0u && g.z > 0u);
+            dst_counts.Store(job.w + part * 4u, part_live ? 1u : 0u);
+        }
+        return;
+    }
     if (!live) {
         record[0] = 0u;
         record[1] = 0u;
@@ -192,6 +233,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
 /// Dword count of a single-argument indirect record of `kind`.
 pub(crate) fn words(kind: u32) -> Option<u32> {
+    if kind == KIND_SPLIT_DISPATCH {
+        return Some(3);
+    }
     super::min_stride(kind).map(|bytes| bytes / 4)
 }
 
@@ -208,7 +252,7 @@ pub(crate) struct Table {
     counts_base: u32,
     sources: [u64; SOURCES],
     times: Vec<u32>,
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    known: crate::turbo::FastMap<(u32, u32, u32), u32>,
 }
 
 impl Table {
@@ -245,7 +289,7 @@ impl Table {
         let offsets = |i: u32| {
             (
                 u64::from(self.args_base + i * SLOT),
-                u64::from(self.counts_base + i * 4),
+                u64::from(self.counts_base + i * COUNT_SLOT),
             )
         };
         if let Some(&i) = self.known.get(&key)

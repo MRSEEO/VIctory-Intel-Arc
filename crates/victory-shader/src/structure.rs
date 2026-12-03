@@ -135,6 +135,109 @@ impl Bools {
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
     }
 
+    /// Logical negation of `b` if that BDD node already exists in `self`.
+    pub fn complement(&self, b: Bool) -> Option<Bool> {
+        fn rec(bools: &Bools, b: Bool, memo: &mut HashMap<Bool, Option<Bool>>) -> Option<Bool> {
+            if b == Bool::FALSE {
+                return Some(Bool::TRUE);
+            }
+            if b == Bool::TRUE {
+                return Some(Bool::FALSE);
+            }
+            if let Some(&hit) = memo.get(&b) {
+                return hit;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            let res = match (rec(bools, lo, memo), rec(bools, hi, memo)) {
+                (Some(nlo), Some(nhi)) => bools.unique.get(&(v, nlo, nhi)).copied(),
+                _ => None,
+            };
+            memo.insert(b, res);
+            res
+        }
+        rec(self, b, &mut HashMap::new())
+    }
+
+    /// Evaluates `b` with variable `var` fixed to `val`, if the resulting BDD node
+    /// already exists in `self`.
+    fn restrict_existing(&self, b: Bool, var: u32, val: bool) -> Option<Bool> {
+        fn rec(
+            bools: &Bools,
+            b: Bool,
+            var: u32,
+            val: bool,
+            memo: &mut HashMap<Bool, Option<Bool>>,
+        ) -> Option<Bool> {
+            if b == Bool::FALSE || b == Bool::TRUE {
+                return Some(b);
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v == var {
+                return Some(if val { hi } else { lo });
+            }
+            if v > var {
+                return Some(b);
+            }
+            if let Some(&hit) = memo.get(&b) {
+                return hit;
+            }
+            let res = match (
+                rec(bools, lo, var, val, memo),
+                rec(bools, hi, var, val, memo),
+            ) {
+                (Some(nlo), Some(nhi)) => {
+                    if nlo == nhi {
+                        Some(nlo)
+                    } else {
+                        bools.unique.get(&(v, nlo, nhi)).copied()
+                    }
+                }
+                _ => None,
+            };
+            memo.insert(b, res);
+            res
+        }
+        rec(self, b, var, val, &mut HashMap::new())
+    }
+
+    /// Factors conjuncts (`a & rest` or `!a & rest`) out of `b` whenever
+    /// `can_factor(atom, rest)` returns `true`.
+    /// Returns `(factors, rest)` where `b` holds iff every `(atom, expect_true)`
+    /// in `factors` matches `expect_true` AND `rest` holds.
+    pub fn factor_and(
+        &self,
+        mut b: Bool,
+        mut can_factor: impl FnMut(Atom, Bool) -> bool,
+    ) -> (Vec<(Atom, bool)>, Bool) {
+        let mut factors = Vec::new();
+        loop {
+            let mut progress = false;
+            let vars = self.vars(b);
+            for var in vars {
+                let atom = self.atoms[var as usize];
+                if self.restrict_existing(b, var, false) == Some(Bool::FALSE)
+                    && let Some(rest) = self.restrict_existing(b, var, true)
+                    && can_factor(atom, rest)
+                {
+                    factors.push((atom, true));
+                    b = rest;
+                    progress = true;
+                } else if self.restrict_existing(b, var, true) == Some(Bool::FALSE)
+                    && let Some(rest) = self.restrict_existing(b, var, false)
+                    && can_factor(atom, rest)
+                {
+                    factors.push((atom, false));
+                    b = rest;
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        (factors, b)
+    }
+
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
         let mut vars = self.vars(b);
@@ -1844,5 +1947,28 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn factor_and_extracts_positive_and_negated_conjuncts() {
+        let mut b = Bools::new();
+        let g = b.atom(Atom::Lane(Value(1)), 0);
+        let u1 = b.atom(Atom::Uniform(Value(2)), 0);
+        let u2 = b.atom(Atom::Uniform(Value(3)), 0);
+        let nu2 = b.not(u2);
+        let conj = b.and(g, u1);
+        let conj = b.and(conj, nu2);
+
+        let (factors, rest) = b.factor_and(conj, |a, _| matches!(a, Atom::Uniform(_)));
+        assert_eq!(rest, g);
+        assert_eq!(factors.len(), 2);
+        assert!(factors.contains(&(Atom::Uniform(Value(2)), true)));
+        assert!(factors.contains(&(Atom::Uniform(Value(3)), false)));
+
+        // Disjunction `g | u1` must NOT factor `u1` as a conjunct.
+        let disj = b.or(g, u1);
+        let (dfactors, drest) = b.factor_and(disj, |a, _| matches!(a, Atom::Uniform(_)));
+        assert!(dfactors.is_empty());
+        assert_eq!(drest, disj);
     }
 }

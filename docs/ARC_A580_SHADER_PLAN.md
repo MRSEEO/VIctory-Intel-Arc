@@ -26,25 +26,25 @@ RDNA2 -> DXIL translation emits very large CFG / `phi` graphs with heavy live-re
 1. Extract and inventory the 5 `warm-bad.txt` compute shaders + `CS_ShadowRenderTiled` (DXIL size, basic-block count, `phi` count, waterfall depth, `[WaveSize(32)]` presence).
 2. Shrink emitted DXIL before IGC:
    - Further audit `[WaveSize(32)]` emission so independent compute kernels compile at `SIMD16`/`SIMD8` (2x–4x more GRFs per lane).
-   - Port additional IR/bitcode simplification passes (`opt.rs`, lean spread/masked-patch reductions) and A/B test `VICTORY_SHADER_OPT=127`.
+   - Port additional IR/bitcode simplification passes (`opt.rs`, lean spread/masked-patch reductions) and validate rendering with `VICTORY_SHADER_OPT=63`.
 3. **Exit criterion:** Isolated Stage-2 `.pso` compile completes in `< 3–5 s` with `< 1 GB` RAM spike and zero runtime GPU hangs.
 
 ---
 
 ## Group 2 — Driver `0x80070057` (`E_INVALIDARG`) Pipeline Refusals (31 Remaining on Arc A580)
 
-### Current Verified Breakdown (as of 2026-11-28, DXC 1.9 + D3D12 Debug Layer on Arc A580)
+### Current Verified Breakdown (as of 2026-12-03, DXC 1.9 on Arc A580; `refused=37`, `not_translated=2` in live run `175331`)
 
-We validated all 32 previously refused pipelines directly against Intel Arc A580 hardware and `dxil.dll` 1.9:
+Earlier DXC 1.9 + D3D12 Debug Layer validation breakdown across 32 baseline pipelines, updated for Batch E-2 / Wave E shader optimizations:
 
 | Category | Count | Root Cause on Intel Arc A580 (Xe-HPG) | Status / Fix Path |
 | :--- | :---: | :--- | :--- |
 | **`CS_AlphTransmissionPrefilterMip`** (`#2da4beb386509b77`) | ~~1~~ -> **0** | Missing per-instruction `lanes.guards` in `resource.rs` under Wave32 | **FIXED (2026-11-28)** — validated & running live in 3D |
 | **24 Mesh/Pixel pairs** (17 `PS_*AlphaPrepass*` / `PS_WindshieldWiperMask`; all 24 `MS_*` succeed!) + **`CS_VisHair`** (`#b6df66af105d8b2d`) | **25** | Hardware capability: Arc A580 reports **`AtomicInt64OnTypedResourceSupported == FALSE`** (`D3D12_FEATURE_DATA_D3D12_OPTIONS9`), while the translated shaders emit 64-bit typed texture/buffer atomics (`Interlocked*` on `R64_UINT` / typed UAV) | Needs software/fallback lowering (e.g., `RWByteAddressBuffer` 64-bit atomics if `AtomicInt64OnGroupShared` / raw 64-bit atomics are supported, or split 32-bit emulation / alternate visibility buffer path) |
-| **Compute shaders with Wave64 LDS lane-branch regions** (incl. `2cc4c197ee29e291`, `369cbe906ea72764`, `02384a60fda6f2d0`, `6b82bc7d22016cb5`) | **4** | Console Wave64 shaders with LDS read/write inside a single lane-branch region under Wave32 host (`VICTORY_WAVE_WIDE` is unsafe due to TDR risk on divergent loops) | Requires safe Wave32 lowering / LDS flag handling (`VICTORY_LDS_FLAGS`) without blanket `VICTORY_WAVE_WIDE` |
-| **Water compute shaders** (`5dc3b25986622949`, `6f225b641c5b0708`) | **2** | Require **hardware FP64** (`DoublePrecisionFloatShaderOps == FALSE` on Xe-HPG) in addition to Wave64 LDS patterns | Needs emulated FP64 (paired FP32 / `df64` arithmetic) + `lds_init_hoists` |
+| **Compute shaders with Wave64 LDS lane-branch regions** (incl. `2cc4c197ee29e291`, `369cbe906ea72764`, `02384a60fda6f2d0`, `6b82bc7d22016cb5`) | **4** | Console Wave64 shaders with LDS read/write inside a single lane-branch region under Wave32 host (`VICTORY_WAVE_WIDE` is unsafe due to TDR risk on divergent loops) | `2cc4c197ee29e291` sped up cleanly via Batch E-2/Wave E (`4.4–4.7 ms` live); remaining refused kernels need safe Wave32 lowering / paired fallback |
+| **Water compute shaders** (`5dc3b25986622949`, `6f225b641c5b0708`) | **2** | Require **hardware FP64** (`DoublePrecisionFloatShaderOps == FALSE` on Xe-HPG) in addition to Wave64 LDS patterns | **`water_tile_append` / `water_light_writers` + Wave E/Batch E-2 (`a3662f9`, `6121ff5`) landed** (halved cutscene water cost); full FP64 fallback (`df64`) & further `5dc3b259` boat-scene optimization (`38.5 ms` in `F#3540`) remain open |
 
-**Total refused at runtime:** **31** (down from 32). Every refused pipeline is hardware-capability-bound on Xe-HPG (64-bit typed atomics, FP64, or Wave64-only LDS lane regions).
+**Current runtime count:** **`37` refused (`0x80070057`) / `2` untranslated** (`arc_a580_20261203_175331.log`, `0` TDRs). Refusals remain hardware-capability-bound on Xe-HPG (64-bit typed atomics, FP64, or Wave64-only LDS lane regions).
 
 ---
 
@@ -66,6 +66,7 @@ Indirect lighting currently uses the lightweight `VICTORY_AMBIENT=0.5` stand-in 
 ---
 
 ## Profiling Tooling for Shader Changes
-To verify frame-time impact without adding synchronization stalls:
-1. Port lightweight GPU submission span telemetry (`VICTORY_CARD_SPANS=1`) to separate pure GPU execution time from CPU queue idle gaps.
-2. Add an asynchronous ring-buffered `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` profiler (`VICTORY_PROFILE=1`) logging periodic Top-10 heaviest PSO/pass categories (Compute, Mesh/Pixel, XeSS-SR, IndirectCompaction, Copy/Upload) without `WaitForFence`.
+
+`VICTORY_GPU_PROF=auto` samples D3D12 GPU timestamps on frames 59, 119, and so on. The following `[60F]` report ranks the ten most expensive sampled GPU operations and includes CPU copy, readback and synchronization timings for the window.
+
+Use `VICTORY_SHADER_OPT=63` for in-game profiling. The WIDE pass in `127` corrupted eyes and other textures on Arc A580 even when restricted to compute. See the [November 30 run log](ARC_A580_PORT_LOG.md#2026-11-30--wide-disabled-after-arc-a580-rendering-regression) for the rollback and cache behavior.
