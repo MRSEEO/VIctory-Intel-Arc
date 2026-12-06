@@ -280,6 +280,9 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// The host list's [`HostList::rests`] when this state last bound
+    /// (`crate::mesh_rest`).
+    host_rests: u64,
     host_heaps: [usize; 2],
     /// Tables made afresh in this list: `(host_id, table, slot count, contents)` →
     /// first dynamic slot + `VICTORY_READY_ONCE` epoch/reader cache. Keying by
@@ -1343,6 +1346,21 @@ impl State {
         };
     }
 
+    /// The rest pipeline was bound on `list` since this state last bound
+    /// (`crate::mesh_rest`): what it replaced is set again by the next bind.
+    fn rested(&mut self, list: &HostList) {
+        let rests = list.rests();
+        if self.host_rests == rests {
+            return;
+        }
+        self.host_rests = rests;
+        self.host_pipeline = 0;
+        self.host_roots[0] = 0;
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }
@@ -1969,6 +1987,13 @@ impl State {
         saw_bindless_buf_write: &mut bool,
     ) -> bool {
         self.last_bind_failure = None;
+        // A mesh pipeline is not left bound under a pipeline of another
+        // kind (`crate::mesh_rest`); one the rest pipeline replaced is bound
+        // again, with its root signature (and topology).
+        if !p.mesh {
+            list.leave_mesh();
+        }
+        self.rested(list);
         list.begin_command();
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2125,6 +2150,9 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(pso) };
             self.host_pipeline = pso.as_raw() as usize;
+            if p.mesh {
+                list.mesh_bound();
+            }
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(pso);
@@ -4976,6 +5004,9 @@ impl State {
             ));
             return false;
         }
+        // The copies and clamp passes below are recorded past no mesh
+        // pipeline (`crate::mesh_rest`).
+        list.leave_mesh();
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             crate::pipeline::note_trace_drop(self.pipeline as This, true, "indirect_args_oob", || None);

@@ -238,11 +238,29 @@ fn skip_rt_without_bvh_policy() -> (bool, bool, bool) {
     })
 }
 
+/// Shader hashes whose pipelines are left out (`VICTORY_LEAVE_OUT=<16 hex
+/// digits>[,..]`), ported from djesseazy/VIctory-INTEL: passes that hang or
+/// page-fault an Arc card, or cost most of its frame for no visible change.
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        std::env::var("VICTORY_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    })
+}
+
 fn match_left_out(
     shaders: &[Arc<Shader>],
     skip_tiled: bool,
     (skip_resolve, skip_activate, skip_other_rt): (bool, bool, bool),
 ) -> Option<(&'static str, bool)> {
+    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+        return Some(("named in VICTORY_LEAVE_OUT, left out", false));
+    }
     if skip_tiled
         && shaders.iter().any(|s| {
             s.stage == "compute"
