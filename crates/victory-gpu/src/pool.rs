@@ -364,7 +364,7 @@ struct Pool<B> {
     most: usize,
     use_fence: bool,
     retry_growth_at: u64,
-    budget_retry_at: u64,
+    budget_retry_at: [u64; 3],
     pending_growth: u64,
 }
 
@@ -379,7 +379,7 @@ impl<B: Clone> Pool<B> {
             most,
             use_fence,
             retry_growth_at: 0,
-            budget_retry_at: 0,
+            budget_retry_at: [0; 3],
             pending_growth: 0,
         }
     }
@@ -980,11 +980,12 @@ pub(crate) unsafe fn texture(
         return TextureAlloc::Fallback;
     };
     let tick = now();
+    let tier_idx = usize::from(tier).min(2);
     let allocation = {
         let mut pool = lock(&TEXTURES);
         match pool.try_existing(info.SizeInBytes, align, tick, tier, block_size) {
             Ok(found) => Ok(found),
-            Err(_) if tick < pool.budget_retry_at => return TextureAlloc::BudgetFull,
+            Err(_) if tick < pool.budget_retry_at[tier_idx] => return TextureAlloc::BudgetFull,
             Err(false) => return TextureAlloc::Fallback,
             Err(true) => {
                 let Some(pending) = pool.reserve_growth(block_size, u64::MAX) else {
@@ -1002,7 +1003,7 @@ pub(crate) unsafe fn texture(
                 if !crate::resource::block_room_for(mem, pending, block_size) {
                     let mut pool = lock(&TEXTURES);
                     pool.pending_growth -= block_size;
-                    pool.budget_retry_at = tick.saturating_add(250);
+                    pool.budget_retry_at[tier_idx] = tick.saturating_add(250);
                     drop(pool);
                     let refused = BLOCKS_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
                     if refused <= 8 || refused.is_multiple_of(256) {

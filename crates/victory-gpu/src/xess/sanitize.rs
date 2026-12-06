@@ -303,6 +303,9 @@ pub(crate) fn record_color<'a>(
         }
     };
 
+    list.end_render_pass();
+    list.flush_pending_clears();
+    list.flush_buffer_barriers();
     list.keep(&scratch.tex);
     list.keep(&heap);
 
@@ -332,6 +335,9 @@ pub(crate) fn record_color<'a>(
 /// Restores the sanitized scratch texture from `NON_PIXEL_SHADER_RESOURCE` back to
 /// `UNORDERED_ACCESS` after `xessD3D12Execute` without crossing `COMMON`.
 pub(crate) fn restore_uav(list: &HostList, tex: &ID3D12Resource) {
+    list.end_render_pass();
+    list.flush_pending_clears();
+    list.flush_buffer_barriers();
     // SAFETY: `tex` was transitioned to `NON_PIXEL_SHADER_RESOURCE` by `record_color`.
     unsafe {
         list.list.ResourceBarrier(&[transition(

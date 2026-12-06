@@ -470,6 +470,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
+    list.end_render_pass();
+    list.flush_pending_clears();
+    list.flush_buffer_barriers();
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }

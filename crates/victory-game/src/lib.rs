@@ -4,9 +4,11 @@
 //! is defined in docs/asset-policy.md.
 
 pub mod cityhash;
+pub mod hooks;
 pub mod pipelines;
 pub mod sgd5;
 pub mod shaderpack;
+pub mod subrender;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

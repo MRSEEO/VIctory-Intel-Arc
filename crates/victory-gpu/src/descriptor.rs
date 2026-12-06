@@ -197,6 +197,55 @@ fn mirror(handle: u64) {
     }
 }
 
+/// Immediately removes a slot freed via `desc_view_pool_free` from pending
+/// texture-upload, span, and buffer queues while its live host descriptor stays
+/// intact for in-flight submissions until `view_slots_returning`.
+#[cfg(windows)]
+pub(crate) fn view_slot_freed(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(h) = heaps.iter().find(|h| (h.backing.start..h.end).contains(&handle)) else {
+        return;
+    };
+    let Some(index) = h.backing.index(handle) else {
+        return;
+    };
+    if let Some(Some(host)) = h.backing.host.get() {
+        host.slot_freed(index);
+    }
+}
+
+/// Batch-clears host descriptors for view slots `crate::slotfree` is about to
+/// return to the title's free list (after their tags were zeroed and all
+/// in-flight lists landed), dropping stale kept host resources immediately.
+#[cfg(windows)]
+pub(crate) fn view_slots_returning(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.is_empty() {
+        return;
+    }
+    let mut by_heap: Vec<Vec<u32>> = vec![Vec::new(); heaps.len()];
+    for &handle in handles {
+        if let Some((hi, h)) = heaps
+            .iter()
+            .enumerate()
+            .find(|(_, h)| (h.backing.start..h.end).contains(&handle))
+            && let Some(index) = h.backing.index(handle)
+        {
+            by_heap[hi].push(index);
+        }
+    }
+    for (hi, indices) in by_heap.into_iter().enumerate() {
+        if !indices.is_empty()
+            && let Some(Some(host)) = heaps[hi].backing.host.get()
+        {
+            host.clear_slots_batch(&indices);
+        }
+    }
+}
+
 /// Whether `handle` still lies in a live shader-visible heap.
 #[cfg(windows)]
 fn has_shader_slot(handle: u64) -> bool {
@@ -253,9 +302,9 @@ struct SyncPart {
 }
 
 #[cfg(windows)]
-const SYNC_BEFORE_CHUNK: usize = 64;
+const SYNC_BEFORE_CHUNK: usize = 16;
 #[cfg(windows)]
-const SYNC_MAKE_CHUNK: usize = 64;
+const SYNC_MAKE_CHUNK: usize = 16;
 
 /// Mirrors descriptor records copied directly into placed shader-visible heaps
 /// as plain CPU bytes (without `Create*View` or `CopyDescriptors`).
@@ -348,6 +397,7 @@ pub(crate) fn sync_heaps() {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
+            #[cfg(feature = "diagnostics")]
             let mut last_guard: Option<(usize, bool)> = None;
             for &(from, to) in chunk {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -370,16 +420,19 @@ pub(crate) fn sync_heaps() {
                     continue;
                 }
                 out.pages += 1;
-                let block = from / crate::watch::PAGE;
-                let guarded = match last_guard {
-                    Some((b, g)) if b == block => g,
-                    _ => {
-                        let g = crate::watch::guarded(from, to);
-                        last_guard = Some((block, g));
-                        g
-                    }
-                };
-                out.views += u64::from(guarded);
+                #[cfg(feature = "diagnostics")]
+                {
+                    let block = from / crate::watch::PAGE;
+                    let guarded = match last_guard {
+                        Some((b, g)) if b == block => g,
+                        _ => {
+                            let g = crate::watch::guarded(from, to);
+                            last_guard = Some((block, g));
+                            g
+                        }
+                    };
+                    out.views += u64::from(guarded);
+                }
                 out.bytes += (to - from) as u64;
                 let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
                     continue;
@@ -403,7 +456,7 @@ pub(crate) fn sync_heaps() {
                     if words[0] != VIEW_TAG {
                         if host.shows_none(index) {
                             out.nothing += 1;
-                        } else {
+                        } else if !crate::slotfree::is_waiting(start + u64::from(index) * step) {
                             out.nulls.push(index);
                             out.kinds[if samplers { 3 } else { 0 }] += 1;
                         }
@@ -432,7 +485,7 @@ pub(crate) fn sync_heaps() {
             out
         };
         let total_bytes: usize = parts.iter().map(|&(f, t)| t - f).sum();
-        let found: Vec<SyncPart> = if parallel && parts.len() > 1 && total_bytes > (32 << 10) {
+        let found: Vec<SyncPart> = if parallel && parts.len() > 1 && total_bytes >= (16 << 10) {
             let target_chunks = 24usize.min(parts.len());
             let chunk_bytes = (total_bytes / target_chunks).clamp(16 << 10, 128 << 10);
             let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(target_chunks);
@@ -853,12 +906,37 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shape_index: std::collections::BTreeMap::new(),
 });
 
+// Sample on the calling thread, avoiding a shared counter on every lookup.
+fn sample_views_lock() -> Option<std::time::Instant> {
+    thread_local! { static SEQUENCE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    if !crate::profiler::stream_diag() { return None; }
+    let next = SEQUENCE.get().wrapping_add(1);
+    SEQUENCE.set(next);
+    (next % 256 == 1).then(std::time::Instant::now)
+}
+
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+    let started = sample_views_lock();
+    let guard = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(started) = started {
+        let ns = started.elapsed().as_nanos() as u64;
+        use crate::profiler::{add, Metric};
+        add(Metric::ViewReadNs, ns);
+        add(Metric::ViewReadSamples, 1);
+    }
+    guard
 }
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+    let started = sample_views_lock();
+    let guard = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(started) = started {
+        let ns = started.elapsed().as_nanos() as u64;
+        use crate::profiler::{add, Metric};
+        add(Metric::ViewWriteNs, ns);
+        add(Metric::ViewWriteSamples, 1);
+    }
+    guard
 }
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 

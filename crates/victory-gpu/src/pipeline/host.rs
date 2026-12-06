@@ -672,7 +672,14 @@ impl HostPipeline {
                 CS: cs_code,
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&cs_code)], "");
+            let cs_container = stages.first().map(|(s, _)| s.container.as_slice());
+            let name = super::library::name_for_containers(
+                cs_container.as_slice(),
+                "compute",
+                &root_blob,
+                &[&code_bytes(&cs_code)],
+                "",
+            );
             let made = super::library::pipeline_cached(
                 &name,
                 // SAFETY: the description points at live data.

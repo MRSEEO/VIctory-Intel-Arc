@@ -592,6 +592,15 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            static STREAM_DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *STREAM_DIAG.get_or_init(|| std::env::var("VICTORY_STREAM_DIAG").as_deref() == Ok("1")) {
+                tracing::info!(requests = *requests, output_bytes = *bytes, queued = waiting,
+                    staged_bytes = self.staged, staging_cap = self.staging, staging_waits = self.refused,
+                    interval_ms = elapsed.as_millis() as u64, file_read_worker_ms = (reading * 1000.0) as u64,
+                    busy_worker_ms = busy.as_millis() as u64, bcpack_output_bytes = self.bcpack.0,
+                    "stream_io: DirectStorage completion window");
+                // The debug event may be compiled out in release builds.
+            }
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -604,6 +613,7 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            self.refused = 0;
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;

@@ -617,6 +617,33 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     )
 }
 
+pub(crate) fn name_for_containers(
+    containers: &[&[u8]],
+    kind: &str,
+    root: &[u8],
+    code: &[&[u8]],
+    state: &str,
+) -> String {
+    let disc = discriminators_for_containers(
+        containers,
+        victory_shader::emit::translation_discriminators(),
+        victory_shader::emit::water_licm(),
+    );
+    name_for_discriminators(victory_shader::emit::host_settings(), disc, kind, root, code, state)
+}
+
+fn discriminators_for_containers(
+    containers: &[&[u8]],
+    base: [u32; 3],
+    water_licm_on: bool,
+) -> [u32; 3] {
+    let mut d = base;
+    for c in containers {
+        d = victory_shader::emit::translation_discriminators_for_container(c, d, water_licm_on);
+    }
+    d
+}
+
 #[cfg(test)]
 fn name_for(host_settings: [u32; 4], kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     name_for_discriminators(
@@ -1313,6 +1340,42 @@ mod tests {
         assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 2, true, 2, 63), "graphics", b"r", &[b"dx"], "s"));
         assert_ne!(base, name_for_discriminators(hs, pack(1024, 1, true, 2, 63), "graphics", b"r", &[b"dx"], "s"));
         assert_ne!(base, name_for_discriminators(hs, pack(1 << 20, 1, true, 1, 63), "graphics", b"r", &[b"dx"], "s"));
+    }
+
+    #[test]
+    fn water_licm_pso_and_blob_keys_stay_stable_for_normal_and_split_targets() {
+        let fake_dxbc = |digest: [u8; 16]| {
+            let mut out = vec![0u8; 32];
+            out[0..4].copy_from_slice(b"DXBC");
+            out[4..20].copy_from_slice(&digest);
+            out[24..28].copy_from_slice(&32u32.to_le_bytes());
+            out
+        };
+        let hs = [1_000_000, 32, 32, 8 << 1];
+        let base_disc = victory_shader::emit::pack_translation_discriminators(1 << 20, 2, true, 2, 63);
+        let normal = fake_dxbc([0x11; 16]);
+        let tiled = fake_dxbc([
+            0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90,
+        ]);
+        let local = fake_dxbc([
+            0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6,
+        ]);
+        let pso_pair = |c: &[u8]| {
+            let n0 = name_for_discriminators(hs, discriminators_for_containers(&[c], base_disc, false), "compute", b"r", &[b"dx"], "");
+            let n1 = name_for_discriminators(hs, discriminators_for_containers(&[c], base_disc, true), "compute", b"r", &[b"dx"], "");
+            let b0 = super::super::blob_cache::blob_key_for(&n0, hs, base_disc);
+            let b1 = super::super::blob_cache::blob_key_for(&n1, hs, base_disc);
+            ((n0, n1), (b0, b1))
+        };
+        let ((nn0, nn1), (nb0, nb1)) = pso_pair(&normal);
+        assert_eq!(nn0, nn1, "normal PSO library key must stay identical across LICM=0/1");
+        assert_eq!(nb0, nb1, "normal Intel .pso key must stay identical across LICM=0/1");
+        let ((tn0, tn1), (tb0, tb1)) = pso_pair(&tiled);
+        assert_ne!(tn0, tn1, "TILED water PSO library key must split LICM=0/1");
+        assert_ne!(tb0, tb1, "TILED water Intel .pso key must split LICM=0/1");
+        let ((ln0, ln1), (lb0, lb1)) = pso_pair(&local);
+        assert_ne!(ln0, ln1, "LOCAL_LIGHTS water PSO library key must split LICM=0/1");
+        assert_ne!(lb0, lb1, "LOCAL_LIGHTS water Intel .pso key must split LICM=0/1");
     }
 
     #[test]

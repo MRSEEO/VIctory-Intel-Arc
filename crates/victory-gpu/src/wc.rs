@@ -9,7 +9,7 @@
 //! ranges (culling, counters) still copy back normally.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// Kinds of title memory, by what the title asked for.
@@ -25,9 +25,85 @@ pub(crate) enum Kind {
 const KINDS: usize = 4;
 const NAMES: [&str; KINDS] = ["unknown", "cached", "write-combined", "uncached"];
 
-/// Console protection bits for CPU cacheability.
+/// Console protection bits for CPU cacheability and GPU access.
 const UNCACHED: u32 = 0x200;
 const WRITE_COMBINED: u32 = 0x400;
+const GPU_EXECUTE_READ: u32 = 0x8000;
+
+static HAS_EXECUTE_READ: AtomicBool = AtomicBool::new(false);
+static TRACK_RANGES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn track_ranges() {
+    TRACK_RANGES.store(true, Ordering::Relaxed);
+}
+
+fn execute_read_ranges() -> &'static RwLock<Vec<(usize, usize)>> {
+    static RANGES: OnceLock<RwLock<Vec<(usize, usize)>>> = OnceLock::new();
+    RANGES.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn update_execute_read(from: usize, to: usize, add: bool) {
+    if from >= to {
+        return;
+    }
+    if !add && !HAS_EXECUTE_READ.load(Ordering::Acquire) {
+        return;
+    }
+    let mut list = execute_read_ranges()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut next: Vec<(usize, usize)> = Vec::with_capacity(list.len() + 2);
+    for &(lo, hi) in list.iter() {
+        if hi <= from || lo >= to {
+            next.push((lo, hi));
+        } else {
+            if lo < from {
+                next.push((lo, from));
+            }
+            if hi > to {
+                next.push((to, hi));
+            }
+        }
+    }
+    if add {
+        tracing::info!(
+            base = format_args!("{from:#x}"),
+            size = format_args!("{:#x}", to - from),
+            "title_memory_protection: registered GPU_EXECUTE_READ range"
+        );
+        next.push((from, to));
+        next.sort_unstable_by_key(|&(lo, _)| lo);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(next.len());
+        for (lo, hi) in next {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        *list = merged;
+    } else {
+        *list = next;
+    }
+    HAS_EXECUTE_READ.store(!list.is_empty(), Ordering::Release);
+}
+
+/// Returns `true` when `[at, at + len)` lies wholly inside a reservation
+/// labelled `GPU_EXECUTE_READ` (`0x8000`, e.g. the title's transient CBV pool).
+pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
+    if len == 0 || !HAS_EXECUTE_READ.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let list = execute_read_ranges()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|&(lo, hi)| lo <= at && end <= hi)
+}
 
 /// Whether title memory ranges are tracked (needed for stats or `no_back`).
 pub(crate) fn on() -> bool {
@@ -220,15 +296,31 @@ fn kind_of_protection(protect: u32) -> Kind {
     }
 }
 
+/// Records only the `GPU_EXECUTE_READ` (`0x8000`) protection bit for
+/// split placeholder reservations (`MEM_REPLACE_PLACEHOLDER`) without altering
+/// `wc::ranges()` / `VICTORY_WC_NO_BACK` classification.
+pub fn title_execute_read(at: usize, len: usize, protect: u32) {
+    if at == 0 || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    update_execute_read(at, end, protect & GPU_EXECUTE_READ != 0);
+}
+
 /// Records the console memory protection requested for `[at, at + len)`.
 pub fn title_memory_protection(at: usize, len: usize, protect: u32) {
-    if !on() || at == 0 || len == 0 {
+    if at == 0 || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    update_execute_read(at, end, protect & GPU_EXECUTE_READ != 0);
+    if !on() && !TRACK_RANGES.load(Ordering::Relaxed) {
         return;
     }
     insert(
         &mut ranges().write().unwrap_or_else(|e| e.into_inner()),
         at,
-        at.saturating_add(len),
+        end,
         kind_of_protection(protect),
     );
 }
@@ -259,6 +351,49 @@ pub(crate) fn kind(address: usize) -> Kind {
         Some((_, &(end, k))) if address < end => k,
         _ => Kind::Unknown,
     }
+}
+
+/// True when the entire `[at, at + len)` range lies in `Kind::WriteCombined` memory.
+pub(crate) fn in_wc(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+    let mut cur = at;
+    if let Some((_, &(e, k))) = map.range(..=cur).next_back()
+        && k == Kind::WriteCombined
+        && e > cur
+    {
+        cur = e;
+    }
+    while cur < end {
+        match map.get(&cur) {
+            Some(&(e, Kind::WriteCombined)) if e > cur => cur = e,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// True when any byte of `[at, at + len)` intersects `Kind::WriteCombined` memory.
+pub(crate) fn meets_wc(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, &(e, k))) = map.range(..at).next_back()
+        && e > at
+        && k == Kind::WriteCombined
+    {
+        return true;
+    }
+    map.range(at..end).any(|(_, &(_, k))| k == Kind::WriteCombined)
 }
 
 static UP: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];

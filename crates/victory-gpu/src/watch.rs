@@ -971,6 +971,7 @@ fn published(start: usize, end: usize) -> bool {
 }
 
 /// Whether any block of `[start, end)` is currently guarded read-only view memory.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn guarded(start: usize, end: usize) -> bool {
     if start >= end {
         return false;
@@ -1488,6 +1489,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
     if len != 0 {
         let end = at.saturating_add(len);
@@ -1879,6 +1881,7 @@ pub fn title_memory_written(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::finals::written(at, len, false);
     let mode = page_writes();
     let end = at.saturating_add(len);
     WRITTEN[0].fetch_add(1, Ordering::Relaxed);

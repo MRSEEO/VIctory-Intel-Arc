@@ -101,6 +101,7 @@ pub extern "system" fn XMemVirtualAlloc(
             0
         },
     };
+    let asked_kind = kind;
     let asked_protect = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -115,6 +116,17 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
+            if !base.is_null() {
+                victory_gpu::title_execute_read(base as usize, size, asked_protect);
+                victory_gpu::title_memory_reservation(
+                    base as usize,
+                    size,
+                    asked_kind,
+                    flags,
+                    asked_protect,
+                    true,
+                );
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -179,6 +191,14 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         victory_gpu::title_memory_protection(at as usize, size, asked_protect);
+        victory_gpu::title_memory_reservation(
+            at as usize,
+            size,
+            asked_kind,
+            flags,
+            asked_protect,
+            !base.is_null(),
+        );
     }
     at
 }
@@ -1883,7 +1903,37 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// Non-blocking snapshot of mapped physical pages inside `[from, to)` for
+/// `victory_gpu::poolheap` layout packing.
+fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+    let physical = match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let first = physical
+        .views
+        .range(..=from)
+        .next_back()
+        .filter(|&(&base, &(len, _))| base + len > from)
+        .map_or(from, |(&base, _)| base);
+    for (&base, (len, slice)) in physical.views.range(first..to) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        let mut at = if base < from {
+            base + (from - base).next_multiple_of(PAGE)
+        } else {
+            base
+        };
+        while at < (base + len).min(to) {
+            out.push((at, [section, slice.index + (at - base) / PAGE]));
+            at += PAGE;
+        }
+    }
+    true
+}
+
 pub(crate) fn module() -> HleModule {
+    victory_gpu::mapped_pages_from(mapped_pages);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -1916,6 +1966,40 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn mapped_pages_reports_shared_physical_frame_identity() {
+        let mut n = 2usize;
+        let mut pages = [0usize; 2];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(a, 0);
+        assert_eq!(XMemMapPhysicalPages(a as *mut c_void, 2, pages.as_ptr()), a as *mut c_void);
+        assert_eq!(
+            XMemMapPhysicalPages((a + 2 * PAGE) as *mut c_void, 1, pages.as_ptr()),
+            (a + 2 * PAGE) as *mut c_void
+        );
+        let mut out = Vec::new();
+        assert!(mapped_pages(a, a + 4 * PAGE, &mut out));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].0, a);
+        assert_eq!(out[1].0, a + PAGE);
+        assert_eq!(out[2].0, a + 2 * PAGE);
+        assert_eq!(out[0].1, out[2].1);
+        assert_ne!(out[0].1, out[1].1);
+        let _ = XMemMapPhysicalPages(a as *mut c_void, 4, std::ptr::null());
+        let _ = XMemFreePhysicalPages(2, pages.as_ptr());
+        // SAFETY: freeing test reservation.
+        unsafe {
+            VirtualFree(a as *mut c_void, 0, MEM_RELEASE);
+        }
     }
 
     #[test]

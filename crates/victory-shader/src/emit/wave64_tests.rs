@@ -1707,6 +1707,214 @@ fn wave_e_soundness_regressions_loop_guard_partial_valu_and_non_uniform_sgpr_on_
 }
 
 #[test]
+fn multi_wave_exchange_unlocks_variable_simd_and_runs_on_gpu() {
+    // `(8, 8, 1)` Wave64 shader with 512 B program LDS + explicit barrier, wave-wide branch,
+    // guarded + unguarded `v_readfirstlane_b32` (hitting lanes >= 38), and associative wave OR
+    // — NO unsectioned fixed-wave instructions (`v_mbcnt`/`v_permlane`/`v_readlane`). Under
+    // `Auto` on Intel Arc A580 (`8..32`), must omit `[WaveSize(32)]` and run accurately on GPU.
+    let mut words = vec![
+        0x3406_0283,              // v_lshlrev_b32 v3, 3, v1       (tid.y * 8)
+        0x4A06_0700,              // v_add_nc_u32 v3, v0, v3       (flat = 0..63)
+        0x3408_0682,              // v_lshlrev_b32 v4, 2, v3       (lds byte off = flat * 4)
+        0x4A0A_06FF, 0x0000_0064, // v_add_nc_u32 v5, 100, v3      (lds val = 100 + flat)
+        0xD834_0000, 0x0000_0504, // ds_write_b32 v4, v5
+        0xBF8A_0000,              // s_barrier
+        0xD8D8_0000, 0x0800_0004, // ds_read_b32 v8, v4            (v8 = 100 + flat)
+        0x4A0C_06FF, 0x0000_00C8, // v_add_nc_u32 v6, 200, v3      (v6 = 200 + flat)
+        0x7E0E_0303,              // v_mov_b32 v7, v3              (v7 = flat for WAVE_OR -> 63)
+        0x7D82_06A5,              // v_cmp_lt_u32 vcc, 37, v3      (flat > 37 => 38..63)
+        0xBE90_246A,              // s_and_saveexec_b64 s[16:17], vcc
+    ];
+    let branch_idx = words.len();
+    words.push(0xBF84_0000); // s_cbranch_scc0 -> filled below
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.push(0x7E24_0508); // v_readfirstlane_b32 s18, v8   (expects 138)
+    let after_idx = words.len();
+    words[branch_idx] = 0xBF84_0000 | ((after_idx - branch_idx - 1) as u32);
+    words.extend_from_slice(&[
+        0xBEFE_0410,              // s_mov_b64 exec, s[16:17]
+        0x7E26_0506,              // v_readfirstlane_b32 s19, v6   (expects 200)
+        0x8112_1312,              // s_add_i32 s18, s18, s19       (338)
+        0x8112_0712,              // s_add_i32 s18, s18, s7        (338 + 63 = 401)
+        0x4A12_0612,              // v_add_nc_u32 v9, s18, v3      (401 + flat)
+        0xE070_1000, 0x8002_0904, // buffer_store_dword v9, v4, s[8:11], 0 offen
+    ]);
+    let mut prog = native(&words);
+    if let StageIo::Cs(cs) = &mut prog.io {
+        cs.threads = [8, 8, 1];
+        cs.rsrc2 |= (1 << 11) | (1 << 15); // v0..v1 thread IDs + 512 B (128 dwords) program LDS
+    }
+    let p = ir::build(&prog.code, prog.wave64, prog.vgprs).expect("ir::build");
+    let io = io::raise(&p, &prog).expect("io::raise");
+    let mut wide = HashSet::new();
+    let prev_min = lower::TEST_HOST_MIN_WAVE.replace(Some(8));
+    let prev_max = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_mode = lower::TEST_WAVE_SIZE_MODE.replace(Some(lower::WaveSizeMode::Auto));
+    let out = loop {
+        let st = structure::structure_wide(&p, &wide).expect("structure_wide");
+        let res = resource::track(&p, &prog.layout, prog.stage, Some(&st)).expect("track");
+        let _ = lower::take_needs();
+        match lower::lower(&lower::Parts {
+            native: &prog,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        }) {
+            Ok(out) => break out,
+            Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what) => {
+                let needs = lower::take_needs();
+                let more = lower::branches_around(&st, &needs).expect("branches_around");
+                assert!(
+                    more.iter().any(|&b| wide.insert(b)),
+                    "wave-wide retry made no progress for {what}"
+                );
+            }
+            Err(e) => panic!("lower failed: {e}"),
+        }
+    };
+    lower::TEST_HOST_MIN_WAVE.set(prev_min);
+    lower::TEST_HOST_WAVE.set(prev_max);
+    lower::TEST_WAVE_SIZE_MODE.set(prev_mode);
+    assert_eq!(out.wave_size, None, "multi-wave exchange must omit [WaveSize]");
+    assert_eq!(psv_wave_range(&out.dxil), (0, u32::MAX));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut out.dxil.clone())
+            .expect("multi-wave DXIL must validate");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: out.dxil,
+        user_data: out.user_data,
+        samplers: out.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: out.root_cbvs,
+        root_srvs: out.root_srvs,
+        root_uavs: out.root_uavs,
+        root_indexed_views: Vec::new(),
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+    let got = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(64)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch")
+        .into_iter()
+        .next()
+        .unwrap();
+    let want: Vec<u32> = (0u32..64).map(|i| 401 + i).collect();
+    assert_eq!(got, want, "multi-wave exchange GPU output must match RDNA2");
+}
+
+#[test]
+fn multi_wave_2d_quad_perm_unlocks_variable_simd_and_runs_on_gpu() {
+    // `(8, 8, 1)` Wave64 shader with 2D `quad_perm:[3,2,1,0]` + wave-wide `WAVE_OR`.
+    // Under `P1_MULTI_WAVE_QUAD`, must omit `[WaveSize(32)]`, validate with `dxil.dll`,
+    // and execute accurately on local GPU across all 64 lanes.
+    let mut words = vec![
+        0x3406_0283,              // v_lshlrev_b32 v3, 3, v1       (tid.y * 8)
+        0x4A06_0700,              // v_add_nc_u32 v3, v0, v3       (flat = 0..63)
+        0x3408_0682,              // v_lshlrev_b32 v4, 2, v3       (byte off = flat * 4)
+        0x7E0E_0303,              // v_mov_b32 v7, v3              (for WAVE_OR -> 63)
+        0x7E12_02FA, 0xFF0C_1B03, // v_mov_b32 v9, v3 quad_perm:[3,2,1,0] bound_ctrl:1 fi:1
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x4A12_1207,              // v_add_nc_u32 v9, s7, v9       (63 + (flat ^ 3))
+        0xE070_1000, 0x8002_0904, // buffer_store_dword v9, v4, s[8:11], 0 offen
+    ]);
+    let mut prog = native(&words);
+    if let StageIo::Cs(cs) = &mut prog.io {
+        cs.threads = [8, 8, 1];
+        cs.rsrc2 |= 1 << 11; // v0..v1 thread IDs
+    }
+    let p = ir::build(&prog.code, prog.wave64, prog.vgprs).expect("ir::build");
+    let io = io::raise(&p, &prog).expect("io::raise");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &prog.layout, prog.stage, Some(&st)).expect("track");
+    let prev_min = lower::TEST_HOST_MIN_WAVE.replace(Some(8));
+    let prev_max = lower::TEST_HOST_WAVE.replace(Some(32));
+    let prev_mode = lower::TEST_WAVE_SIZE_MODE.replace(Some(lower::WaveSizeMode::Auto));
+    let prev_p1 = super::TEST_PHASE1_FLAGS.replace(Some(super::P1_MULTI_WAVE_QUAD));
+    let out = lower::lower(&lower::Parts {
+        native: &prog,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    super::TEST_PHASE1_FLAGS.set(prev_p1);
+    lower::TEST_HOST_MIN_WAVE.set(prev_min);
+    lower::TEST_HOST_WAVE.set(prev_max);
+    lower::TEST_WAVE_SIZE_MODE.set(prev_mode);
+    assert_eq!(out.wave_size, None, "2D quad_perm multi-wave must omit [WaveSize]");
+    assert_eq!(psv_wave_range(&out.dxil), (0, u32::MAX));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut out.dxil.clone())
+            .expect("2D quad_perm multi-wave DXIL must validate");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: out.dxil,
+        user_data: out.user_data,
+        samplers: out.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: out.root_cbvs,
+        root_srvs: out.root_srvs,
+        root_uavs: out.root_uavs,
+        root_indexed_views: Vec::new(),
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+    let got = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(64)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch")
+        .into_iter()
+        .next()
+        .unwrap();
+    let want: Vec<u32> = (0u32..64).map(|i| 63 + (i ^ 3)).collect();
+    assert_eq!(got, want, "2D quad_perm multi-wave GPU output must match RDNA2");
+}
+
+#[test]
 #[ignore = "opt-in fixture translator/validator: set VICTORY_BENCH_DXBC_DIR and VICTORY_BENCH_OUT_DIR"]
 fn translate_and_validate_dxbc_fixtures() {
     let dir = std::path::PathBuf::from(

@@ -534,6 +534,9 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
     let Some(list) = crate::list::host_list(title_list) else {
         return ERROR_PARAMETER;
     };
+    list.end_render_pass();
+    list.flush_pending_clears();
+    list.flush_buffer_barriers();
     let output = d.resources[OUTPUT].resource as This;
     let input = d.resources[0].resource as This;
     let Some(destination) = crate::resource::host_copy(output) else {

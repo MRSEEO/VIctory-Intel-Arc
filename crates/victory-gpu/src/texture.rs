@@ -484,6 +484,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         COPY_SOURCE
     };
     let first = list.first_use(placed as usize);
+    list.end_render_pass();
+    list.flush_pending_clears();
+    list.flush_buffer_barriers();
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
@@ -645,6 +648,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::list::ensure_state(list, source, before);
     }
     list.note_dred_done();
+    crate::formatviews::add(crate::formatviews::N::Copies, 1);
     true
 }
 
@@ -995,6 +999,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         const COPY_DEST: u32 = 0x400;
+        list.end_render_pass();
+        list.flush_pending_clears();
+        list.flush_buffer_barriers();
         crate::list::ensure_state(list, resource, COPY_DEST);
         list.init_placed_for_upload(resource, staging.first > staging.level0);
         list.note_dred(|| {
@@ -1122,6 +1129,9 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         && let Some(host) = host()
     {
         const COPY_DEST: u32 = 0x400;
+        list.end_render_pass();
+        list.flush_pending_clears();
+        list.flush_buffer_barriers();
         crate::list::ensure_state(list, resource, COPY_DEST);
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
@@ -1327,19 +1337,63 @@ impl Staging {
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
+        self.refresh_with(true);
+    }
+
+    /// Parallel-safe texture refresh for worker threads: completes without waiting
+    /// on fences or allocating new pool versions, returning `false` cleanly without
+    /// mutating `last` cursors if main-thread work is required.
+    pub(crate) fn refresh_parallel(&self) -> bool {
+        self.refresh_with(false)
+    }
+
+    pub(crate) fn watch_span(&self) -> (usize, usize) {
+        let start = self.memory as usize;
+        (start, start.saturating_add(self.size))
+    }
+
+    pub(crate) fn byte_size(&self) -> usize {
+        self.size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<Self>> {
+        staging(resource, texture, first)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_ready(&self) -> bool {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).ready
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_release_title(resource: This) {
+        // SAFETY: COM vtable slot 0x10 = IUnknown::Release on a live title resource.
+        unsafe {
+            let vtbl = *(resource as *const *const *const ());
+            let release: extern "system" fn(This) -> u32 =
+                std::mem::transmute(*vtbl.byte_add(0x10));
+            let _ = release(resource);
+        }
+    }
+
+    fn refresh_with(&self, allow_wait: bool) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
-        let read = self.refresh_now();
+        let Some(read) = self.refresh_now_with(allow_wait) else {
+            return false;
+        };
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        true
     }
 
-    /// Returns the bytes of title memory read.
-    fn refresh_now(&self) -> usize {
+    /// Returns the bytes of title memory read (`None` when deferred to main thread).
+    fn refresh_now_with(&self, allow_wait: bool) -> Option<usize> {
         let whole = std::time::Instant::now();
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
-        let read = self.refresh_timed(&mut last);
+        let read = self.refresh_timed_with(&mut last, allow_wait)?;
         if last.previous.as_ref()
             .and_then(|(version, _)| StagingVersion::reusable_after(version))
             .is_some_and(|fence| host().is_some_and(|host| host.staging_fence_complete(fence)))
@@ -1347,32 +1401,44 @@ impl Staging {
             last.previous = None;
         }
         REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        read
+        Some(read)
     }
 
-    fn refresh_timed(&self, last: &mut Last) -> usize {
+    fn refresh_timed_with(&self, last: &mut Last, allow_wait: bool) -> Option<usize> {
+        let (saved_asked, saved_partial, saved_hash) = (last.asked, last.partial, last.hash);
         if self.on_demand && self.judgement() != self.judged() {
             last.asked = 0;
             last.hash = None;
             last.partial = None;
         }
+        let restore = |last: &mut Last| {
+            last.asked = saved_asked;
+            last.partial = saved_partial;
+            last.hash = saved_hash;
+        };
         let size = self.size;
         let start = self.memory as usize;
         if let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
-                return 0;
+                return Some(0);
             }
+            let mut outcome = Detile::Done;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                if self.detile(last, read, false) {
+                outcome = self.detile_with(last, read, false, allow_wait);
+                if outcome == Detile::Done {
                     last.asked = now;
                 }
             });
+            if outcome == Detile::NeedsMain {
+                restore(last);
+                return None;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
+            return Some(size);
         }
         // View memory has no write-watch, and a texture there was hashed
         // whole at every check: 229 MB and 51 ms a frame in a gameplay view
@@ -1399,7 +1465,7 @@ impl Staging {
             }
             let hot = hot_textures() && frame < last.hot_until;
             if unwritten && !turn && !hot {
-                return 0;
+                return Some(0);
             }
             blind = unwritten;
         }
@@ -1419,7 +1485,7 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now(start, size) else {
-                return self.refresh_unlocked(last, size);
+                return self.refresh_unlocked_with(last, size, allow_wait, (saved_asked, saved_partial, saved_hash));
             };
             mapped
         } else {
@@ -1433,11 +1499,12 @@ impl Staging {
             // Throttle the expensive scan while the journal reports no writes or remaps.
             let frame = crate::frame::current();
             if blind && last.partial.is_some_and(|at| frame < at + 30) {
-                return 0;
+                return Some(0);
             }
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            let mut needs_main = false;
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = blake3::hash(read);
@@ -1448,14 +1515,26 @@ impl Staging {
                     last.hash = Some(hash);
                     return false;
                 }
-                if !self.detile(last, read, false) {
-                    last.partial = None;
-                    last.asked = 0;
-                    return false;
+                match self.detile_with(last, read, false, allow_wait) {
+                    Detile::Done => {
+                        last.hash = Some(hash);
+                        true
+                    }
+                    Detile::Failed => {
+                        last.partial = None;
+                        last.asked = 0;
+                        false
+                    }
+                    Detile::NeedsMain => {
+                        needs_main = true;
+                        false
+                    }
                 }
-                last.hash = Some(hash);
-                true
             });
+            if needs_main {
+                restore(last);
+                return None;
+            }
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1463,45 +1542,45 @@ impl Staging {
             if changed {
                 found_blind(last);
             }
-            return size;
+            return Some(size);
         }
-        if through_copy() || !crate::watch::install() {
-            return with_title(self.memory, size, |tiled| {
-                let hash = blake3::hash(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
-                    return size;
-                }
-                if self.detile(last, tiled, true) {
+        let scan_full = |last: &mut Last, tiled: &[u8]| -> Option<bool> {
+            let hash = blake3::hash(tiled);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            if last.hash == Some(hash) {
+                return Some(false);
+            }
+            match self.detile_with(last, tiled, true, allow_wait) {
+                Detile::Done => {
                     last.hash = Some(hash);
-                    found_blind(last);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-                } else {
-                    last.asked = 0;
+                    Some(true)
                 }
-                size
-            });
-        }
-        // SAFETY: committed memory of the texture's layout size, and it
-        // stays committed while `_mapped` is held.
-        let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = blake3::hash(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
-            return size;
-        }
-        if self.detile(last, tiled, true) {
-            last.hash = Some(hash);
-            found_blind(last);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                Detile::Failed => {
+                    last.asked = 0;
+                    Some(false)
+                }
+                Detile::NeedsMain => None,
+            }
+        };
+        let scanned = if through_copy() || !crate::watch::install() {
+            with_title(self.memory, size, |tiled| scan_full(last, tiled))
         } else {
-            last.asked = 0;
+            // SAFETY: committed memory of the texture's layout size, and it
+            // stays committed while `_mapped` is held.
+            let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+            scan_full(last, tiled)
+        };
+        let Some(changed) = scanned else {
+            restore(last);
+            return None;
+        };
+        if changed {
+            found_blind(last);
         }
-        size
+        Some(size)
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
@@ -1509,49 +1588,73 @@ impl Staging {
     /// is not there at this moment. Then nothing is taken and the texture
     /// is looked at again at its next refresh (what was learnt about writes
     /// to it is forgotten, so that it is not passed over as unwritten).
-    /// Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    /// Returns the bytes read (`None` when deferred to main thread).
+    fn refresh_unlocked_with(
+        &self,
+        last: &mut Last,
+        size: usize,
+        allow_wait: bool,
+        saved: (u64, Option<u64>, Option<blake3::Hash>),
+    ) -> Option<usize> {
         use std::sync::atomic::Ordering::Relaxed;
+        let mut needs_main = false;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
             let hash = blake3::hash(read);
             if last.hash != Some(hash) {
-                if !self.detile(last, read, true) {
-                    last.asked = 0;
-                    return true;
+                match self.detile_with(last, read, true, allow_wait) {
+                    Detile::Done => last.hash = Some(hash),
+                    Detile::Failed => {
+                        last.asked = 0;
+                        return true;
+                    }
+                    Detile::NeedsMain => {
+                        needs_main = true;
+                        return false;
+                    }
                 }
-                last.hash = Some(hash);
             }
             true
         });
+        if needs_main {
+            last.asked = saved.0;
+            last.partial = saved.1;
+            last.hash = saved.2;
+            return None;
+        }
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
-            size
+            Some(size)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
-            0
+            Some(0)
         }
     }
 
-    fn make_writable(&self, last: &mut Last) -> bool {
+    fn make_writable_mode(&self, last: &mut Last, allow_wait: bool) -> Detile {
         // An unsealed range may be named by recorded lists, but no copy has been prepared yet.
         if !last.sealed {
-            return true;
+            return Detile::Done;
         }
-        let Some(host) = host() else { return false };
+        let Some(host) = host() else {
+            return Detile::Failed;
+        };
         let current = StagingVersion::reusable_after(&last.current);
         if current.is_some_and(|fence| host.staging_fence_complete(fence)) {
-            return true;
+            return Detile::Done;
         }
         let previous = last.previous.as_ref()
             .and_then(|(version, _)| StagingVersion::reusable_after(version));
         if previous.is_some_and(|fence| host.staging_fence_complete(fence)) {
             let (version, _) = last.previous.as_mut().unwrap();
             std::mem::swap(&mut last.current, version);
-            return true;
+            return Detile::Done;
+        }
+        if !allow_wait {
+            return Detile::NeedsMain;
         }
         if last.previous.is_none()
             && let Some(reserve) = VersionReserve::take(&VERSION_RESERVE, self.bytes, 128 << 20)
@@ -1559,30 +1662,36 @@ impl Staging {
         {
             let old = std::mem::replace(&mut last.current, Arc::new(version));
             last.previous = Some((old, reserve));
-            return true;
+            return Detile::Done;
         }
         // Recorded lists without a fence must keep their range until they are submitted or reset.
         let Some((fence, reuse_previous)) = current.map(|f| (f, false))
             .into_iter().chain(previous.map(|f| (f, true))).min()
         else {
-            return false;
+            return Detile::Failed;
         };
         if !host.wait_staging_fence(fence) {
-            return false;
+            return Detile::Failed;
         }
         if reuse_previous {
             let (version, _) = last.previous.as_mut().unwrap();
             std::mem::swap(&mut last.current, version);
         }
-        true
+        Detile::Done
+    }
+
+    #[cfg(test)]
+    fn detile(&self, last: &mut Last, tiled: &[u8], all_committed: bool) -> bool {
+        self.detile_with(last, tiled, all_committed, true) == Detile::Done
     }
 
     /// Detiles `tiled` into a range no submitted copy can still read.
-    fn detile(&self, last: &mut Last, tiled: &[u8], all_committed: bool) -> bool {
-        last.asked = 0;
-        if !self.make_writable(last) {
-            return false;
+    fn detile_with(&self, last: &mut Last, tiled: &[u8], all_committed: bool, allow_wait: bool) -> Detile {
+        match self.make_writable_mode(last, allow_wait) {
+            Detile::Done => {}
+            other => return other,
         }
+        last.asked = 0;
         last.sealed = false;
         last.ready = false;
         last.hash = None;
@@ -1629,13 +1738,20 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 once!(?e, mip, slice, "texture not detiled");
-                return false;
+                return Detile::Failed;
             }
         }
         last.ready = true;
         last.uploaded = None;
-        true
+        Detile::Done
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detile {
+    Done,
+    Failed,
+    NeedsMain,
 }
 
 /// Copies a CPU-written linear video plane from title memory into the list's
@@ -2751,5 +2867,40 @@ void main(uint3 id : SV_DispatchThreadID) {
 
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
+    }
+
+    #[test]
+    fn staging_refresh_parallel_defers_sealed_busy_version_without_corrupting_last() {
+        let Some(_) = super::host() else { return };
+        let title_memory = vec![0x33u8; 4096];
+        let words = tex2d_words(16, 4, 1, 1, 28, 0);
+        let title = crate::resource::texture_at(title_memory.as_ptr() as u64, &words).unwrap();
+        let copy = crate::resource::host_copy(title).unwrap();
+        let staging = super::Staging::test_staging(title, &copy.texture, 0).unwrap();
+        assert!(staging.refresh_parallel(), "initial unsealed refresh succeeds in parallel");
+        assert!(staging.test_ready());
+        let first_hash = staging.last.lock().unwrap().hash;
+        assert!(first_hash.is_some());
+        // Sealed staging with non-reusable fence (`current` strong_count == 2 -> None)
+        // must defer cleanly (`false`) on workers without clobbering `asked` / `hash` / `sealed`.
+        let held_upload = staging.take_upload(&copy).unwrap();
+        {
+            let mut last = staging.last.lock().unwrap();
+            last.asked = 77;
+            last.partial = Some(9);
+            last.hash = None;
+        }
+        assert!(!staging.refresh_parallel(), "busy sealed version must defer to main thread");
+        {
+            let last = staging.last.lock().unwrap();
+            assert_eq!(last.asked, 77);
+            assert_eq!(last.partial, Some(9));
+            assert!(last.hash.is_none());
+            assert!(last.sealed);
+        }
+        drop(held_upload);
+        staging.refresh();
+        assert!(staging.refresh_parallel(), "unwritten re-refresh after drop succeeds in parallel");
+        release_title_resource(title);
     }
 }

@@ -33,7 +33,7 @@ pub(crate) const SLOT: u32 = 32;
 /// jobs at `+0`, 2 per-part counts at `+0` and `+4` for [`KIND_SPLIT_DISPATCH`]).
 pub(crate) const COUNT_SLOT: u32 = 8;
 /// Maximum distinct source argument buffers bound per batch pass.
-pub(crate) const SOURCES: usize = 4;
+pub(crate) const SOURCES: usize = 8;
 /// Maximum batches per device-local scratch chunk (`16 * 256 * 32 = 128 KiB` args,
 /// `16 * 256 * 8 = 32 KiB` counts).
 pub(crate) const BATCHES: u32 = 16;
@@ -41,17 +41,21 @@ pub(crate) const BATCHES: u32 = 16;
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
-#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), UAV(u1), UAV(u2)"
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
+ByteAddressBuffer src4 : register(t4);
+ByteAddressBuffer src5 : register(t5);
+ByteAddressBuffer src6 : register(t6);
+ByteAddressBuffer src7 : register(t7);
 // Header: uint count at byte 0. Per job at 16 + i * 16:
-//   x: source (0..1) | kind (4..7) | words (8..11) | times (16..31)
+//   x: source (0..2) | kind (4..7) | words (8..11) | times (16..31)
 //   y: byte offset in source
 //   z: byte offset in dst_args
 //   w: byte offset in dst_counts
-ByteAddressBuffer jobs : register(t4);
+ByteAddressBuffer jobs : register(t8);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer dst_counts : register(u1);
 RWByteAddressBuffer budget : register(u2);
@@ -69,7 +73,11 @@ uint load_src(uint source, uint at) {
     if (source == 0u) return src0.Load(at);
     if (source == 1u) return src1.Load(at);
     if (source == 2u) return src2.Load(at);
-    return src3.Load(at);
+    if (source == 3u) return src3.Load(at);
+    if (source == 4u) return src4.Load(at);
+    if (source == 5u) return src5.Load(at);
+    if (source == 6u) return src6.Load(at);
+    return src7.Load(at);
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -92,7 +100,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         kind = (job.x >> 4u) & 15u;
         words = min((job.x >> 8u) & 15u, 5u);
         for (uint w = 0u; w < words; w++) {
-            record[w] = load_src(job.x & 3u, job.y + w * 4u);
+            record[w] = load_src(job.x & 7u, job.y + w * 4u);
         }
         if (kind <= 1u) {
             // A record with >= MOST_DRAW vertices/indices per instance is an

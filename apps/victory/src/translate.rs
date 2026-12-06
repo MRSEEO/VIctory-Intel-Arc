@@ -183,6 +183,12 @@ pub fn run(
     if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         victory_shader::emit::set_host_max_wave(n);
     }
+    if let Some(n) = std::env::var("VICTORY_HOST_MIN_WAVE").ok().and_then(|v| v.parse().ok()) {
+        victory_shader::emit::set_host_min_wave(n);
+    }
+    if let Ok(v) = std::env::var("VICTORY_HOST_DOUBLES") {
+        victory_shader::emit::set_host_doubles(!matches!(v.trim(), "0" | "false" | "off"));
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         let v = Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -283,6 +289,7 @@ pub fn run(
         "             {} emitted of {} compute programs; {} validated, {} pipelines",
         t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
     );
+    println!("             CS WaveSize: {}", emit::wave_size_report());
     println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines

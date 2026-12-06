@@ -910,6 +910,8 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        #[cfg(windows)]
+        crate::heapfeed::layer_wrote(at as usize, bytes);
     }
 }
 
@@ -1002,7 +1004,8 @@ extern "system" fn present(
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
-            tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            let cs_wave = victory_shader::emit::wave_size_report();
+            tracing::info!(hits, misses, %cs_wave, "shaders from the cache and translated so far");
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]

@@ -331,27 +331,34 @@ impl HostList {
         if len == 0 || dst == src {
             return true;
         }
-        if !on() {
+        if dst.checked_add(len).is_none() || src.checked_add(len).is_none() {
             return false;
         }
-        if dst.checked_add(len).is_none() || src.checked_add(len).is_none() {
+        let src_owned = crate::alias_pool::owned(src, len);
+        let dst_owned = crate::alias_pool::owned(dst, len);
+        if !on() && !src_owned && !dst_owned {
             return false;
         }
         let Some(host) = host() else {
             return false;
         };
         let src_from_placed = self.has_placed_overlap(src, len);
-        let own = shaders_own(src, len);
+        let own = if src_owned {
+            crate::shadow::find(src as u64, len as u64).filter(|s| s.owned())
+        } else {
+            shaders_own(src, len)
+        };
         let mut targets = peek_all(dst as u64, len as u64);
         if targets.is_empty() {
-            // When `src` was written by shaders (or by an earlier `place_copy`
-            // on this same list), materialize a destination Shadow so we avoid
-            // forcing a synchronous `WHY_READ` settle or reading stale pre-copy
-            // title memory on a fallback `Step::Copy`. Same-list chained copies
-            // materialize up to `MOST`; general shader-owned copies materialize
-            // `< 64 KiB` (system RAM even under `vram_critical()`) or up to
-            // `LAZY_DST_MOST` when VRAM is not critical.
-            if own.is_some()
+            if dst_owned {
+                let Some(found) = crate::shadow::find(dst as u64, len as u64)
+                    .filter(|s| shadow_covers(s, dst as u64, len as u64))
+                else {
+                    return false;
+                };
+                note_shadow(&found, false);
+                targets.push(found);
+            } else if own.is_some()
                 && !crate::residency::critical_commit()
                 && ((src_from_placed && len <= MOST)
                     || (len <= LAZY_DST_MOST
@@ -374,12 +381,15 @@ impl HostList {
         }
         let scratch = match &own {
             Some(_) => None,
-            None if len <= MOST => match self.scratch_at(len as u64) {
+            None if len <= MOST || dst_owned => match self.scratch_at(len as u64) {
                 Some(scratch) => Some(scratch),
                 None => return false,
             },
             None => return false,
         };
+        if src_owned || dst_owned {
+            crate::alias_pool::note_on_card_copy();
+        }
         if let Some(from) = &own
             && !shadow_covers(from, src as u64, len as u64)
         {
@@ -502,13 +512,24 @@ impl HostList {
     /// wrote there at this point in the list, or `None` if shaders do not own
     /// `src`.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
-        if !on() || len == 0 || src.checked_add(len).is_none() {
+        if len == 0 || src.checked_add(len).is_none() {
+            return None;
+        }
+        let src_owned = crate::alias_pool::owned(src, len);
+        if !on() && !src_owned {
             return None;
         }
         let host = host()?;
-        let from = shaders_own(src, len)?;
+        let from = if src_owned {
+            crate::shadow::find(src as u64, len as u64).filter(|s| s.owned())?
+        } else {
+            shaders_own(src, len)?
+        };
         if !shadow_covers(&from, src as u64, len as u64) {
             return None;
+        }
+        if src_owned {
+            crate::alias_pool::note_on_card_copy();
         }
         let between = self.between_fresh(host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
@@ -561,11 +582,11 @@ impl HostList {
     /// same-list CBV reads (`View::Constant` / 64 KiB unaligned root CBVs)
     /// observe the copied bytes instead of stale title memory.
     pub(crate) fn place_cbv(&self, src: usize, len: usize) -> Option<u64> {
-        if len == 0 || !self.has_placed_writes.load(Ordering::Acquire) {
+        if len == 0 {
             return None;
         }
         let end = src.checked_add(len)?;
-        let source = {
+        let source = if self.has_placed_writes.load(Ordering::Acquire) {
             let deferred = self.deferred();
             deferred
                 .placed_writes
@@ -579,7 +600,19 @@ impl HostList {
                             .cloned()
                     })?
                 })
-        }?;
+        } else {
+            None
+        }
+        .or_else(|| {
+            if crate::alias_pool::owned(src, len) {
+                let s = crate::shadow::find(src as u64, len as u64)
+                    .filter(|s| s.owned() && shadow_covers(s, src as u64, len as u64))?;
+                crate::alias_pool::note_owned_cbv();
+                Some(s)
+            } else {
+                None
+            }
+        })?;
         let host = host()?;
         let aligned = (len as u64).max(256).next_multiple_of(256);
         let cbv = self.between_fresh(host, aligned)?;
@@ -697,7 +730,7 @@ pub(super) fn placed_read_split(runs: &[&HostList]) -> Option<(usize, bool)> {
                     Step::Run(_) => {
                         conflicts = true;
                     }
-                    Step::Host(_) | Step::GpuWrite(..) | Step::CardOwns(..) => {}
+                    Step::Host(_) | Step::Budget(_) | Step::GpuWrite(..) | Step::CardOwns(..) => {}
                 }
             }
             if conflicts {

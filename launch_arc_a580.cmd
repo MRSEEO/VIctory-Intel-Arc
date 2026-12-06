@@ -2,15 +2,17 @@
 setlocal EnableExtensions DisableDelayedExpansion
 
 :: ============================================================================
-:: VIctory / KLBF Lab - Intel Arc A580 8 GB
+:: VIctory / KLBF Lab - Intel Arc A580 8 GB (MysteryGame default launcher)
 :: ============================================================================
 ::   Usage:
 ::     launch_arc_a580.cmd
 ::     launch_arc_a580.cmd --no-intro
 ::     launch_arc_a580.cmd --prebuild-fast
-::     launch_arc_a580.cmd ".\title\title.exe"
+::     launch_arc_a580.cmd "C:\Path\To\Title\title.exe"
 ::
-::   Set VICTORY_GAME_EXE or VICTORY_GAME_DIR, or pass the title as an argument.
+::   Defaults:
+::     VICTORY_GAME_DIR=C:\RDPUserFiles\MysteryGame
+::     GAME_EXE=C:\RDPUserFiles\MysteryGame\game_scarlett_master.exe
 :: ============================================================================
 
 for %%I in ("%~dp0.") do set "ROOT=%%~fI"
@@ -48,9 +50,10 @@ if /i "%~1"=="--prebuild-all" (
     goto :parse_args
 )
 
+if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=C:\RDPUserFiles\MysteryGame"
 if not "%~1"=="" set "GAME_EXE=%~1"
 if not defined GAME_EXE if defined VICTORY_GAME_EXE set "GAME_EXE=%VICTORY_GAME_EXE%"
-if not defined GAME_EXE if defined VICTORY_GAME_DIR if exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" set "GAME_EXE=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
+if not defined GAME_EXE if exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" set "GAME_EXE=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
 if not defined GAME_EXE if defined VICTORY_GAME_DIR (
     for %%E in ("%VICTORY_GAME_DIR%\*.exe") do if not defined GAME_EXE set "GAME_EXE=%%~fE"
 )
@@ -168,10 +171,46 @@ if not defined VICTORY_AMBIENT_MOST          set "VICTORY_AMBIENT_MOST=0"
 :: --- PR 4a ---
 if not defined KLBF_TEX_FIFO set "KLBF_TEX_FIFO=0"
 
+
 :: --- PR 4b+5 ---
 if not defined KLBF_HEAP_SKIP                 set "KLBF_HEAP_SKIP=1"
 if not defined VICTORY_TABLE_MEMO             set "VICTORY_TABLE_MEMO=1"
 if not defined KLBF_TREE_FIX                  set "KLBF_TREE_FIX=1"
+
+:: --- Phases 1-3 (2026-12-05): Universal Shader Passes, Texture Unjam, Indirect Pool & CPU Submit/Reaper ---
+if not defined VICTORY_MULTI_WAVE_QUAD        set "VICTORY_MULTI_WAVE_QUAD=1"
+if not defined VICTORY_SINGLE_WRITER          set "VICTORY_SINGLE_WRITER=1"
+if not defined VICTORY_SHADER_LICM            set "VICTORY_SHADER_LICM=1"
+if not defined VICTORY_WAVE_UNPIN             set "VICTORY_WAVE_UNPIN=1"
+if not defined VICTORY_GUARD_SIMP             set "VICTORY_GUARD_SIMP=1"
+if not defined VICTORY_WATER_LICM             set "VICTORY_WATER_LICM=0"
+if not defined VICTORY_TEX_UNJAM              set "VICTORY_TEX_UNJAM=1"
+if not defined VICTORY_INDIRECT_COALESCE      set "VICTORY_INDIRECT_COALESCE=1"
+if not defined VICTORY_FILL_CLOSE             set "VICTORY_FILL_CLOSE=1"
+if not defined VICTORY_SUBMIT_FAST            set "VICTORY_SUBMIT_FAST=1"
+if not defined VICTORY_SHARED_ALLOCATORS      set "VICTORY_SHARED_ALLOCATORS=1"
+if not defined VICTORY_READONLY_REFRESH       set "VICTORY_READONLY_REFRESH=1"
+if not defined VICTORY_SEND_OWN_REUSE         set "VICTORY_SEND_OWN_REUSE=0"
+if not defined VICTORY_ALIAS_POOL_OWNED       set "VICTORY_ALIAS_POOL_OWNED=1"
+if not defined VICTORY_SHARED_PRELUDES        set "VICTORY_SHARED_PRELUDES=1"
+:: POOL_HEAP=0 under subrender (async compute off): eliminates water aliasing & ~114 global aliasing barriers/f (+1.15 fps)
+if not defined VICTORY_POOL_HEAP              set "VICTORY_POOL_HEAP=0"
+if not defined VICTORY_WATER_PATCH            set "VICTORY_WATER_PATCH=1"
+if not defined VICTORY_MADE_SCALARS           set "VICTORY_MADE_SCALARS=1"
+if not defined VICTORY_COUNTED_LOOPS          set "VICTORY_COUNTED_LOOPS=1"
+if not defined VICTORY_FORMAT_VIEWS           set "VICTORY_FORMAT_VIEWS=1"
+if not defined VICTORY_LANE_PAIRS             set "VICTORY_LANE_PAIRS=0"
+
+:: --- Wave 6 (2026-12-06): Title Hooks, 8 Subrender Threads, Fast Cores & Fed Graphics Heap ---
+if not defined VICTORY_SUBRENDER_WORKERS      set "VICTORY_SUBRENDER_WORKERS=8"
+if not defined VICTORY_CORES                  set "VICTORY_CORES=fast"
+if not defined VICTORY_HEAPFEED               set "VICTORY_HEAPFEED=1"
+if not defined VICTORY_HOOK_CBV_ALIGN         set "VICTORY_HOOK_CBV_ALIGN=1"
+if not defined VICTORY_HOOK_VIEW_FREE         set "VICTORY_HOOK_VIEW_FREE=1"
+if not defined VICTORY_HOOK_STREAM_FINAL      set "VICTORY_HOOK_STREAM_FINAL=1"
+if not defined VICTORY_HOOK_WCHEAP            set "VICTORY_HOOK_WCHEAP=1"
+if not defined VICTORY_HOOK_GLOBAL_TABLES     set "VICTORY_HOOK_GLOBAL_TABLES=1"
+if not defined VICTORY_BARRIER_TEX            set "VICTORY_BARRIER_TEX=1"
 
 :: --- Pre-flight Verification ---
 if not defined VICTORY_EXE (
@@ -236,6 +275,7 @@ echo [Arc A580] Intel Ext:   cached_blob=%VICTORY_INTEL_CACHED_BLOB%/%VICTORY_IN
 echo [Arc A580] ShaderCfg:   wave=%VICTORY_WAVE_SIZE_MODE%, group_sync=%VICTORY_GROUP_SYNC%, helper_own=%VICTORY_HELPER_OWN%, stride_cbv=%VICTORY_STRIDE_CBV%, opt=%VICTORY_SHADER_OPT%, max_tex_dim=%VICTORY_TEXTURE_MAX_DIM%
 echo [Arc A580] Memory PR2:  pool_gate=%VICTORY_POOL_GATE%, staging_kept=%VICTORY_STAGING_KEPT%, shadow_idle=%VICTORY_SHADOW_IDLE_POOL_MB%M, preludes=%VICTORY_MAX_PRELUDES%, dstorage_stg=%VICTORY_DSTORAGE_STAGING_MB%M
 echo [Arc A580] CPU PR3:     wc_no_back=%VICTORY_WC_NO_BACK%, wc_stats=%VICTORY_WC_STATS%, reaper=%VICTORY_REAPER%, list_lazy=%KLBF_LIST_LAZY%, refresh_coalesce=%KLBF_REFRESH_COALESCE%, shrink_kept=%KLBF_SHRINK_KEPT%, priority=%KLBF_PRIORITY%
+echo [Arc A580] Wave 5-6:    subrender=%VICTORY_SUBRENDER_WORKERS%, cores=%VICTORY_CORES%, heapfeed=%VICTORY_HEAPFEED%, cbv_align=%VICTORY_HOOK_CBV_ALIGN%, formatviews=%VICTORY_FORMAT_VIEWS%, poolheap=%VICTORY_POOL_HEAP%, barrier_tex=%VICTORY_BARRIER_TEX%
 echo [Arc A580] Lighting:    ambient=%VICTORY_AMBIENT% (air=%VICTORY_AMBIENT_AIR%), skip_intro=%VICTORY_SKIP_INTRO%
 echo [Arc A580] Crash Diag:  DRED=%VICTORY_D3D12_DRED% (markers=%VICTORY_DRED_MARKERS%), Breadcrumbs=%VICTORY_INTEL_BREADCRUMBS%
 echo [Arc A580] Log file:    %LOG_FILE%
@@ -261,7 +301,7 @@ if not defined GAME_EXE (
         goto :prebuild_target_ok
     )
     echo [ERROR] Pass a shader pack or title directory/executable for --prebuild.
-    echo Example: launch_arc_a580.cmd --prebuild-fast ".\title\shaders.rpf"
+    echo Example: launch_arc_a580.cmd --prebuild-fast "C:\Path\To\Title\shaders.rpf"
     if not defined VICTORY_NO_PAUSE pause
     exit /b 2
 )

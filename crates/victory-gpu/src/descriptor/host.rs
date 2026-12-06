@@ -418,6 +418,10 @@ impl PendingPublish {
     fn contains(&self, index: u32) -> bool {
         self.0.contains_key(&index)
     }
+
+    fn clear(&mut self, index: u32) {
+        self.0.remove(&index);
+    }
 }
 
 pub(crate) struct HostHeap {
@@ -1099,6 +1103,11 @@ const TABLED_READ: u32 = 1 << 31;
 /// them through a table.
 pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static LAST_ACTIVE_DUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn last_active_due() -> u64 {
+    LAST_ACTIVE_DUE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether slots draws read through tables leave the queue of textures
 /// picked by index; `VICTORY_TABLED_TEXTURES=1` keeps them in it as
@@ -1144,6 +1153,7 @@ pub(crate) struct TextureQueue {
 /// outside the `textures` mutex.
 #[derive(Default)]
 struct Due {
+    oldest_due: Option<(u64, u32)>,
     /// Unmapped retries (`looks > 0`, not uploaded yet, not post-upload recheck).
     again: Vec<(u64, u32, u64)>,
     /// Post-upload fingerprint rechecks (`checked.0 != 0`).
@@ -1188,30 +1198,47 @@ impl Due {
             mut recheck,
             mut fresh,
             mut urgent,
+            ..
         } = self;
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        let oldest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| a.2.cmp(&b.2);
         let oldest_due_first =
             |a: &(u64, u32, u64), b: &(u64, u32, u64)| (a.0, a.2).cmp(&(b.0, b.2));
-        fresh.sort_unstable_by(newest_first);
-        let mut turns = Vec::with_capacity(fresh.len());
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old {
-            turns.push((fresh[new].1, fresh[new].2, false));
-            new += 1;
-            if new < old {
-                old -= 1;
-                turns.push((fresh[old].1, fresh[old].2, false));
+        let mut turns = Vec::with_capacity(fresh.len().min(max));
+        if fresh.len() > max && max > 0 {
+            let top = max.div_ceil(2);
+            let bot = max - top;
+            fresh.select_nth_unstable_by(top, newest_first);
+            let (newest, rest) = fresh.split_at_mut(top);
+            newest.sort_unstable_by(newest_first);
+            let oldest = if bot > 0 {
+                if rest.len() > bot {
+                    rest.select_nth_unstable_by(bot, oldest_first);
+                }
+                let slice = &mut rest[..bot];
+                slice.sort_unstable_by(oldest_first);
+                slice
+            } else {
+                &mut rest[..0]
+            };
+            for i in 0..top {
+                turns.push((newest[i].1, newest[i].2, false));
+                if i < oldest.len() {
+                    turns.push((oldest[i].1, oldest[i].2, false));
+                }
             }
-        }
-        if fifo {
-            urgent.sort_unstable_by(oldest_due_first);
-            again.sort_unstable_by(oldest_due_first);
-            recheck.sort_unstable_by(oldest_due_first);
         } else {
-            urgent.sort_unstable_by(newest_first);
-            again.sort_unstable_by(newest_first);
-            recheck.sort_unstable_by(newest_first);
+            fresh.sort_unstable_by(newest_first);
+            let (mut new, mut old) = (0, fresh.len());
+            while new < old {
+                turns.push((fresh[new].1, fresh[new].2, false));
+                new += 1;
+                if new < old {
+                    old -= 1;
+                    turns.push((fresh[old].1, fresh[old].2, false));
+                }
+            }
         }
         let had_fresh = !turns.is_empty();
         // Partly-mapped textures first, reserving half the batch for `fresh` when present.
@@ -1220,6 +1247,35 @@ impl Due {
         } else {
             max
         };
+        let probe_limit = if had_fresh {
+            (max / 4).max(1)
+        } else {
+            max
+        };
+        fn select_sort(
+            v: &mut Vec<(u64, u32, u64)>,
+            limit: usize,
+            cmp: impl Fn(&(u64, u32, u64), &(u64, u32, u64)) -> std::cmp::Ordering,
+        ) {
+            if limit == 0 {
+                v.clear();
+                return;
+            }
+            if v.len() > limit {
+                v.select_nth_unstable_by(limit, &cmp);
+                v.truncate(limit);
+            }
+            v.sort_unstable_by(cmp);
+        }
+        if fifo {
+            select_sort(&mut urgent, urgent_cap, oldest_due_first);
+            select_sort(&mut again, probe_limit, oldest_due_first);
+            select_sort(&mut recheck, probe_limit.saturating_sub(again.len()), oldest_due_first);
+        } else {
+            select_sort(&mut urgent, urgent_cap, newest_first);
+            select_sort(&mut again, probe_limit, newest_first);
+            select_sort(&mut recheck, probe_limit.saturating_sub(again.len()), newest_first);
+        }
         let mut order: Vec<(u32, u64, bool)> = urgent
             .into_iter()
             .take(urgent_cap)
@@ -1232,11 +1288,6 @@ impl Due {
             .chain(recheck)
             .map(|(_, index, write)| (index, write, true));
         let mut fresh_iter = turns.into_iter();
-        let probe_limit = if had_fresh {
-            (max / 4).max(1)
-        } else {
-            max
-        };
         let mut probes_emitted = 0usize;
         loop {
             let mut any = false;
@@ -1319,6 +1370,7 @@ impl TextureQueue {
     /// so the `textures` mutex is released before sorting.
     fn due_and_census(&self, frame: u64, want_due: bool, fifo: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
+        let diagnose = want_due && crate::profiler::stream_diag();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
         for (&index, w) in &self.slots {
             if w.mapped > 0 {
@@ -1330,6 +1382,9 @@ impl TextureQueue {
                 c[1] += 1;
                 c[4] = c[4].max(frame.saturating_sub(w.written));
                 if want_due {
+                    if diagnose && due.oldest_due.is_none_or(|old| (w.due, index) < old) {
+                        due.oldest_due = Some((w.due, index));
+                    }
                     due.push_with(index, w, fifo);
                 }
             }
@@ -1533,6 +1588,9 @@ fn view_home(
     len: u64,
     (stride, raw, format): (u32, bool, u32),
 ) -> std::sync::Arc<crate::shadow::Shadow> {
+    if shadow.fed() {
+        return shadow;
+    }
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
         return shadow;
     };
@@ -1973,18 +2031,31 @@ impl HostHeap {
         } else {
             max
         };
-        let (due, census) = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            textures.due_and_census(frame, max > 0, fifo)
-        };
-        (
-            if max == 0 {
-                Vec::new()
-            } else {
-                due.order_with_flags(max, fifo)
-            },
-            census,
-        )
+        let diag = crate::profiler::stream_diag();
+        let before = diag.then(std::time::Instant::now);
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let acquired = diag.then(std::time::Instant::now);
+        let (due, census) = textures.due_and_census(frame, max > 0, fifo);
+        drop(textures);
+        LAST_ACTIVE_DUE.store((due.fresh.len() + due.urgent.len()) as u64, Ordering::Relaxed);
+        let scanned = diag.then(std::time::Instant::now);
+        if diag {
+            let (overdue, slot) = due.oldest_due.map_or((0, 0), |(at, slot)| (frame - at, u64::from(slot)));
+            for (counter, value) in crate::draw::STREAM_QUEUE.iter().zip([
+                due.fresh.len() as u64, due.again.len() as u64, due.recheck.len() as u64,
+                due.urgent.len() as u64, overdue, slot,
+            ]) {
+                counter.store(value, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let ordered = if max == 0 { Vec::new() } else { due.order_with_flags(max, fifo) };
+        if let (Some(before), Some(acquired), Some(scanned)) = (before, acquired, scanned) {
+            use crate::profiler::{add, Metric};
+            add(Metric::StreamLockUs, (acquired-before).as_micros() as u64);
+            add(Metric::StreamScanUs, (scanned-acquired).as_micros() as u64);
+            add(Metric::StreamSortUs, scanned.elapsed().as_micros() as u64);
+        }
+        (ordered, census)
     }
 
     #[cfg(test)]
@@ -2517,6 +2588,9 @@ impl HostHeap {
             return BindlessState::Stale { drop_from_queue: true };
         };
         if tag != VIEW_TAG {
+            if crate::slotfree::is_waiting(h) {
+                return BindlessState::Live;
+            }
             return BindlessState::Stale { drop_from_queue: true };
         }
         let title_key = u64::from(generation) << 32 | u64::from(i);
@@ -3025,7 +3099,12 @@ impl HostHeap {
         }
         if !retired.is_empty() {
             bump_eviction_epoch();
-            crate::host::retire(retired);
+            // Chunk COM disposal so stale batch releases fan across reaper workers.
+            while !retired.is_empty() {
+                let split = retired.len().saturating_sub(16);
+                let chunk = retired.split_off(split);
+                crate::host::retire(chunk);
+            }
         }
     }
 
@@ -3436,6 +3515,30 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Removes a title-freed slot from bindless upload, placed-span, pending-publish,
+    /// and buffer queues immediately on `desc_view_pool_free` while keeping its live
+    /// host descriptor intact for in-flight command lists until `clear_slots_batch`.
+    pub(crate) fn slot_freed(&self, index: u32) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        self.pending_publish
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(index);
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(index);
+        self.placed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(index);
+        if self.buffers.remove(index) {
+            self.changed.put(index);
+        }
+    }
+
     /// Batch-clears non-view slots (`words[0] != VIEW_TAG`) grouped by 256-slot
     /// `KeptSlots` shard so each shard lock, `CopyDescriptors`, `placed`,
     /// `textures`, and `retire` run once per block/batch instead of per slot.
@@ -3443,7 +3546,7 @@ impl HostHeap {
         let mut sorted: Vec<u32> = indices
             .iter()
             .copied()
-            .filter(|&i| i < self.count && !self.shows_none(i))
+            .filter(|&i| i < self.count)
             .collect();
         if sorted.is_empty() {
             return;
@@ -3451,123 +3554,144 @@ impl HostHeap {
         sorted.sort_unstable();
         sorted.dedup();
 
-        let null_src = staged(self.sampler, 0);
-        if let Some(src) = null_src {
-            if self.sampler {
-                null_sampler(src);
+        let need_null: Vec<u32> = sorted
+            .iter()
+            .copied()
+            .filter(|&i| !self.shows_none(i))
+            .collect();
+
+        let mut retired: Vec<ID3D12Resource> = Vec::new();
+        if !need_null.is_empty() {
+            let null_src = staged(self.sampler, 0);
+            if let Some(src) = null_src {
+                if self.sampler {
+                    null_sampler(src);
+                } else {
+                    null_view(src);
+                }
+            }
+            let host_opt = host();
+            let kind = if self.sampler {
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
             } else {
-                null_view(src);
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            };
+            let mut active: Vec<u32> = Vec::with_capacity(256);
+            let mut dest_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(256);
+            let mut dest_sizes: Vec<u32> = Vec::with_capacity(256);
+
+            let mut pos = 0usize;
+            while pos < need_null.len() {
+                let block = need_null[pos] >> 8;
+                let mut end = pos + 1;
+                while end < need_null.len() && (need_null[end] >> 8) == block {
+                    end += 1;
+                }
+                let block_slots = &need_null[pos..end];
+                pos = end;
+
+                // Slots in one 256-slot block have distinct `slot % 512` in ascending order.
+                let _made_guards: Vec<_> = block_slots.iter().map(|&i| self.made.lock(i)).collect();
+                active.clear();
+                for &idx in block_slots {
+                    if self.made.get(idx).unwrap_or(0) != 0 {
+                        self.quick_is(idx, 0);
+                        self.made.set(idx, 0);
+                        self.write_stride(idx, 0);
+                        active.push(idx);
+                    }
+                }
+                if active.is_empty() {
+                    continue;
+                }
+
+                {
+                    let shard = (block as usize) & (KeptSlots::SHARDS - 1);
+                    let mut guard = self.kept.shards[shard]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for &idx in &active {
+                        let (_, local) = KeptSlots::loc(idx as usize);
+                        if let Some(old) = guard.get_mut(local).and_then(Option::take) {
+                            retired.push(old);
+                        }
+                    }
+                }
+
+                match (null_src, host_opt) {
+                    (Some(src), Some(host)) => {
+                        dest_starts.clear();
+                        dest_sizes.clear();
+                        let mut last_end: Option<u32> = None;
+                        for &idx in &active {
+                            if let Some(prev_end) = last_end
+                                && idx == prev_end
+                            {
+                                *dest_sizes.last_mut().expect("non-empty dest_sizes") += 1;
+                                last_end = Some(idx + 1);
+                            } else {
+                                dest_starts.push(self.cpu(idx));
+                                dest_sizes.push(1);
+                                last_end = Some(idx + 1);
+                            }
+                        }
+                        let src_starts = [src; 256];
+                        // SAFETY: all `dest_starts` lie in our shader-visible heap and
+                        // `src` is a live null descriptor in this thread's staging heap.
+                        unsafe {
+                            host.device.CopyDescriptors(
+                                dest_starts.len() as u32,
+                                dest_starts.as_ptr(),
+                                Some(dest_sizes.as_ptr()),
+                                active.len() as u32,
+                                src_starts.as_ptr(),
+                                None,
+                                kind,
+                            )
+                        };
+                    }
+                    _ => {
+                        for &idx in &active {
+                            if self.sampler {
+                                null_sampler(self.cpu(idx));
+                            } else {
+                                null_view(self.cpu(idx));
+                            }
+                        }
+                    }
+                }
             }
         }
-        let host_opt = host();
-        let kind = if self.sampler {
-            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
-        } else {
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-        };
-        let mut retired: Vec<ID3D12Resource> = Vec::new();
-        let mut active: Vec<u32> = Vec::with_capacity(256);
-        let mut dest_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(256);
-        let mut dest_sizes: Vec<u32> = Vec::with_capacity(256);
 
-        let mut pos = 0usize;
-        while pos < sorted.len() {
-            let block = sorted[pos] >> 8;
-            let mut end = pos + 1;
-            while end < sorted.len() && (sorted[end] >> 8) == block {
-                end += 1;
-            }
-            let block_slots = &sorted[pos..end];
-            pos = end;
-
-            // Slots in one 256-slot block have distinct `slot % 512` in ascending order.
-            let _made_guards: Vec<_> = block_slots.iter().map(|&i| self.made.lock(i)).collect();
-            active.clear();
-            for &idx in block_slots {
-                if self.made.get(idx).unwrap_or(0) != 0 {
-                    self.quick_is(idx, 0);
-                    self.made.set(idx, 0);
-                    self.write_stride(idx, 0);
-                    active.push(idx);
-                }
-            }
-            if active.is_empty() {
-                continue;
-            }
-
+        if !self.sampler {
             {
-                let shard = (block as usize) & (KeptSlots::SHARDS - 1);
-                let mut guard = self.kept.shards[shard]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                for &idx in &active {
-                    let (_, local) = KeptSlots::loc(idx as usize);
-                    if let Some(old) = guard.get_mut(local).and_then(Option::take) {
-                        retired.push(old);
-                    }
+                let mut pending = self.pending_publish.lock().unwrap_or_else(|e| e.into_inner());
+                for &idx in &sorted {
+                    pending.clear(idx);
                 }
             }
-
-            match (null_src, host_opt) {
-                (Some(src), Some(host)) => {
-                    dest_starts.clear();
-                    dest_sizes.clear();
-                    let mut last_end: Option<u32> = None;
-                    for &idx in &active {
-                        if let Some(prev_end) = last_end
-                            && idx == prev_end
-                        {
-                            *dest_sizes.last_mut().expect("non-empty dest_sizes") += 1;
-                            last_end = Some(idx + 1);
-                        } else {
-                            dest_starts.push(self.cpu(idx));
-                            dest_sizes.push(1);
-                            last_end = Some(idx + 1);
-                        }
-                    }
-                    let src_starts = [src; 256];
-                    // SAFETY: all `dest_starts` lie in our shader-visible heap and
-                    // `src` is a live null descriptor in this thread's staging heap.
-                    unsafe {
-                        host.device.CopyDescriptors(
-                            dest_starts.len() as u32,
-                            dest_starts.as_ptr(),
-                            Some(dest_sizes.as_ptr()),
-                            active.len() as u32,
-                            src_starts.as_ptr(),
-                            None,
-                            kind,
-                        )
-                    };
-                }
-                _ => {
-                    for &idx in &active {
-                        if self.sampler {
-                            null_sampler(self.cpu(idx));
-                        } else {
-                            null_view(self.cpu(idx));
-                        }
-                    }
+            {
+                let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                for &idx in &sorted {
+                    placed.forget(idx);
                 }
             }
-
-            if !self.sampler {
-                {
-                    let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-                    for &idx in &active {
-                        placed.forget(idx);
-                    }
+            {
+                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                for &idx in &sorted {
+                    textures.remove(idx);
                 }
-                {
-                    let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                    for &idx in &active {
-                        textures.remove(idx);
-                    }
+            }
+            {
+                let mut lru = self.bindless_lru.lock().unwrap_or_else(|e| e.into_inner());
+                for &idx in &sorted {
+                    lru.latest.remove(&idx);
+                    lru.blocks.remove(&idx);
                 }
-                for &idx in &active {
-                    if self.buffers.remove(idx) {
-                        self.changed.put(idx);
-                    }
+            }
+            for &idx in &sorted {
+                if self.buffers.remove(idx) {
+                    self.changed.put(idx);
                 }
             }
         }
@@ -3922,8 +4046,12 @@ impl HostHeap {
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
-            // title released): nothing to read.
+            // title released): nothing to read. Keep held `slotfree` slots
+            // alive until `view_slots_returning` after in-flight lists land.
             if shown != 0 {
+                if crate::slotfree::is_waiting(handle) {
+                    return None;
+                }
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
@@ -4514,23 +4642,34 @@ fn buffer_srv(
         };
     }
     let element = element_size(&desc);
+    // SAFETY: a live buffer.
+    let mut resource = shadow.buffer.clone();
+    let mut width = unsafe { resource.GetDesc() }.Width;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     if window.is_none() {
-        if element == 0 || offset % element != 0 {
-            once!(
-                offset,
-                element,
-                "buffer view not on an element of its host copy"
-            );
+        if element == 0 {
+            once!(offset, element, "buffer view not on an element of its host copy");
             return None;
+        }
+        if offset % element != 0 {
+            if let Some((grid_buf, grid_offset, grid_width)) = shadow.on_element(address, element) {
+                resource = grid_buf;
+                offset = grid_offset;
+                width = grid_width;
+            } else {
+                once!(
+                    offset,
+                    element,
+                    "buffer view not on an element of its host copy"
+                );
+                return None;
+            }
         }
         buffer.FirstElement += offset / element;
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -4552,9 +4691,9 @@ fn buffer_srv(
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+            .CreateShaderResourceView(&resource, Some(&desc), at)
     };
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(resource))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -4674,7 +4813,12 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(
+    texture: &ID3D12Resource,
+    casts: &[u32],
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -4710,6 +4854,9 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if view == 0 {
         return !typeless;
     }
+    if view != own && casts.contains(&view) {
+        return true;
+    }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
     if view != own && crate::resource::target_format(view) == own {
@@ -4719,6 +4866,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         return true;
     }
     if family(view) != family(own) {
+        crate::formatviews::add(crate::formatviews::N::OtherFamily, 1);
         once!(view, own, "view format of another family");
         return false;
     }
@@ -5009,7 +5157,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                         }
                     }
                 }
-                if !fits(&texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                let casts = copy.as_ref().map_or(&[][..], |c| c.casts());
+                if !fits(&texture, casts, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -5080,7 +5229,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 }
                 None => &texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, &[], desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -5112,7 +5261,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
-            if let Some(view) = placed_texture(view) {
+            if let Some(view) = placed_texture_with(view, true) {
                 return make(&view, at);
             }
             const BUFFER: u32 = 1;
@@ -5338,12 +5487,38 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 /// A shader or unordered access view of a texture the title placed in memory
 /// itself, as a view of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
+    placed_texture_with(view, false)
+}
+
+fn placed_texture_with(view: &View, making: bool) -> Option<View> {
     const BUFFER: u32 = 1;
     match view {
         View::Placed(false, resource, desc) if resource[0] != BUFFER => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: Option<[u32; 10]> = desc[..10].try_into().ok();
+            let format = if desc[0] != 0 { desc[0] } else { resource[8] };
+            match crate::resource::cast_at(address, resource, format) {
+                Some(Ok((written, copy))) => {
+                    if making {
+                        crate::formatviews::add(crate::formatviews::N::Views, 1);
+                        copy.note_cast_view();
+                    }
+                    return Some(View::Shader(written as usize, words));
+                }
+                Some(Err(why)) if making => {
+                    use crate::formatviews::{N, add};
+                    add(
+                        match why {
+                            crate::resource::CastLeft::Shape => N::LeftShape,
+                            crate::resource::CastLeft::NotCastable => N::LeftNotCastable,
+                        },
+                        1,
+                    );
+                }
+                _ => {}
+            }
             let texture = crate::resource::texture_at(address, resource)?;
-            Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+            Some(View::Shader(texture as usize, words))
         }
         View::Placed(true, resource, desc) if resource[0] != BUFFER => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -6604,12 +6779,20 @@ mod tests {
             host_heap.buffers.put(idx);
             host_heap.keep(idx, Some(buf.clone()));
         }
-        host_heap.clear_slots_batch(&[0, 1, 2, 5, 255, 256, 257, 512, 9999]);
+        // Unuploaded (`made == 0`) queued slots must also be purged from `textures`,
+        // `bindless_lru`, and `pending_publish` so freed slots never clog the queue.
+        host_heap.textures.lock().unwrap().written(300, 1, 0, false);
+        host_heap.note_bindless_uploaded(300, 1, 1 << 20);
+        host_heap.mark_pending_publish(300, 777);
+        host_heap.clear_slots_batch(&[0, 1, 2, 5, 255, 256, 257, 300, 512, 9999]);
         for &idx in &slots {
             assert!(host_heap.shows_none(idx), "slot {idx} should be null");
             assert!(!host_heap.kept.is_some(idx), "slot {idx} kept should be cleared");
         }
         assert!(host_heap.buffer_slots().is_empty());
+        assert!(!host_heap.has_pending_publish(300));
+        assert!(host_heap.texture_slots_due_classified(2, 16).0.is_empty());
+        assert!(!host_heap.bindless_lru.lock().unwrap().latest.contains_key(&300));
     }
 
     #[test]

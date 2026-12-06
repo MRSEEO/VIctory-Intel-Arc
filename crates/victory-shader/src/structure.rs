@@ -52,6 +52,18 @@ pub enum Atom {
     Constant(u64),
 }
 
+impl Atom {
+    pub fn values(self) -> impl Iterator<Item = Value> {
+        match self {
+            Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) => {
+                Some(v)
+            }
+            Atom::Constant(_) => None,
+        }
+        .into_iter()
+    }
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {

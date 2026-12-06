@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod counted;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
@@ -89,6 +90,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+mod made;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -99,6 +101,7 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod valu_tests;
 mod water_light_writers;
+mod water_patch;
 mod water_tile_append;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
@@ -113,9 +116,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    WaveSizeMode, host_barycentrics, host_doubles, host_max_wave, host_min_wave, host_pixel_wave,
-    host_settings, set_host_barycentrics, set_host_doubles, set_host_max_wave, set_host_min_wave,
-    set_host_pixel_wave, wave_size_mode, wave_size_stats,
+    WaveSizeMode, WaveSizeReport, host_barycentrics, host_doubles, host_max_wave, host_min_wave,
+    host_pixel_wave, host_settings, set_host_barycentrics, set_host_doubles, set_host_max_wave,
+    set_host_min_wave, set_host_pixel_wave, wave_size_mode, wave_size_report, wave_size_stats,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -334,6 +337,185 @@ pub fn bvh_enabled() -> bool {
     }
 }
 
+pub fn water_licm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WATER_LICM").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PHASE1_FLAGS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) const P1_MULTI_WAVE_QUAD: u32 = 1 << 0;
+pub(crate) const P1_SINGLE_WRITER: u32 = 1 << 1;
+pub(crate) const P1_SHADER_LICM: u32 = 1 << 2;
+pub(crate) const P1_WAVE_UNPIN: u32 = 1 << 3;
+pub(crate) const P1_GUARD_SIMP: u32 = 1 << 4;
+pub(crate) const P4B_COUNTED_LOOPS: u32 = 1 << 5;
+pub(crate) const P4B_LANE_PAIRS: u32 = 1 << 6;
+pub(crate) const P4B_WATER_PATCH: u32 = 1 << 7;
+pub(crate) const P5A_MADE_SCALARS: u32 = 1 << 8;
+
+fn phase1_flag(bit: u32, env_name: &str, cell: &std::sync::OnceLock<bool>) -> bool {
+    #[cfg(test)]
+    if let Some(mask) = TEST_PHASE1_FLAGS.get() {
+        return mask & bit != 0;
+    }
+    let _ = bit;
+    *cell.get_or_init(|| std::env::var(env_name).as_deref() == Ok("1"))
+}
+
+pub fn multi_wave_quad_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P1_MULTI_WAVE_QUAD, "VICTORY_MULTI_WAVE_QUAD", &ON)
+}
+
+pub fn single_writer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P1_SINGLE_WRITER, "VICTORY_SINGLE_WRITER", &ON)
+}
+
+pub fn shader_licm_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P1_SHADER_LICM, "VICTORY_SHADER_LICM", &ON)
+}
+
+pub fn wave_unpin_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P1_WAVE_UNPIN, "VICTORY_WAVE_UNPIN", &ON)
+}
+
+pub fn guard_simp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P1_GUARD_SIMP, "VICTORY_GUARD_SIMP", &ON)
+}
+
+pub fn counted_loops_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P4B_COUNTED_LOOPS, "VICTORY_COUNTED_LOOPS", &ON)
+}
+
+pub fn lane_pairs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P4B_LANE_PAIRS, "VICTORY_LANE_PAIRS", &ON)
+}
+
+pub fn water_patch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P4B_WATER_PATCH, "VICTORY_WATER_PATCH", &ON)
+}
+
+pub fn made_scalars_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    phase1_flag(P5A_MADE_SCALARS, "VICTORY_MADE_SCALARS", &ON)
+}
+
+/// Whether `container`'s DXBC digest is one of the two water light compute
+/// shaders eligible for `VICTORY_WATER_LICM`.
+pub fn is_water_licm_target(container: &[u8]) -> bool {
+    Container::parse(container).is_ok_and(|c| {
+        matches!(c.digest, water_light_writers::TILED | water_light_writers::LOCAL_LIGHTS)
+    })
+}
+
+/// Whether `VICTORY_WATER_LICM` is active for `container`.
+pub fn water_licm_active_for(container: &[u8]) -> bool {
+    water_licm() && is_water_licm_target(container)
+}
+
+/// Mixes the `VICTORY_WATER_LICM` discriminator bit only when `licm_on` is true
+/// and `container` matches one of the two target water compute digests.
+pub fn translation_discriminators_with_water_licm(
+    container: &[u8],
+    mut base: [u32; 3],
+    licm_on: bool,
+) -> [u32; 3] {
+    if licm_on && is_water_licm_target(container) {
+        base[1] |= 1 << 7;
+    }
+    base
+}
+
+/// Exact 16-byte DXBC digests of the 6 `CS_ShadowRenderTiledCascades*` compute
+/// shaders eligible for `VICTORY_LANE_PAIRS=1` (matching `cnf/by_hash/whole.rs`).
+const LANE_PAIRS_TARGETS: [[u8; 16]; 6] = [
+    [0xe3, 0x87, 0xb8, 0x4f, 0xdc, 0x0c, 0xf2, 0x23, 0x89, 0xa6, 0xf8, 0x91, 0x95, 0xb7, 0x21, 0x76], // f133e35efed2a48a AlphaCBPPPC
+    [0x80, 0xfc, 0x24, 0xc8, 0x5c, 0x81, 0x3d, 0xec, 0x7e, 0xe6, 0x33, 0xd1, 0xce, 0x45, 0x12, 0x93], // 922e1d0ee1e19a85 AlphaCB
+    [0x96, 0x14, 0x55, 0x50, 0xa0, 0xc6, 0x7e, 0x48, 0xd3, 0xe7, 0x5f, 0x0b, 0x06, 0x01, 0x1f, 0x7e], // 20b78ee12ecdb57d CBPPPC
+    [0x5e, 0x9f, 0xce, 0xf8, 0x72, 0x0e, 0xce, 0xee, 0x9c, 0xcd, 0x9a, 0xa1, 0xee, 0x0b, 0x1a, 0x8a], // be6ce5d849d51127 CB
+    [0x39, 0xd2, 0x98, 0x3b, 0x3f, 0x1a, 0x41, 0xe0, 0x93, 0x90, 0x7e, 0x21, 0x8a, 0x8d, 0x11, 0x77], // ce79e9eba7ae0348 PPPC
+    [0x68, 0xbf, 0x77, 0x35, 0x1a, 0xdc, 0x9d, 0x64, 0xac, 0xb7, 0x45, 0xb2, 0x2d, 0x0b, 0xe9, 0xd3], // fa0bd10a35bfef3c MiscAlphaPPPC
+];
+
+fn is_lane_pairs_target(digest: &[u8; 16]) -> bool {
+    LANE_PAIRS_TARGETS.contains(digest)
+}
+
+/// Returns per-container `d[2]` discriminator bits (`13..=16`) for Phase 4B/5A
+/// passes that can alter `container`, keeping unrelated cached pipelines warm.
+pub fn phase4b_container_bits(container: &[u8]) -> u32 {
+    let counted = counted_loops_on();
+    let pairs = lane_pairs_on();
+    let water = water_patch_on();
+    let made = made_scalars_on();
+    if !(counted || pairs || water || made) {
+        return 0;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return 0;
+    };
+    let mut bits = 0u32;
+    if pairs && is_lane_pairs_target(&c.digest) {
+        bits |= 1 << 14;
+    }
+    if !(counted || water || made) {
+        return bits;
+    }
+    let Some(dxil) = c.part(FourCC::DXIL) else {
+        return bits;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return bits;
+    };
+    let Some(native) = programs.into_iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+        )
+    }) else {
+        return bits;
+    };
+    if counted
+        && native.code.chunks_exact(4).any(|ch| {
+            let w = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            let op = w >> 16;
+            (op == 0xBF84 || op == 0xBF85) && (w as i16) < 0
+        })
+    {
+        bits |= 1 << 13;
+    }
+    if water && water_patch::matches(&native, lower::host_max_wave() == 32) {
+        bits |= 1 << 15;
+    }
+    if made && native.stage == HwStage::Cs && native.wave64 {
+        bits |= 1 << 16;
+    }
+    bits
+}
+
+/// Mixes all per-container discriminator bits (`VICTORY_WATER_LICM` and Phase 4B
+/// passes) into `base` without invalidating unrelated cached pipelines.
+pub fn translation_discriminators_for_container(
+    container: &[u8],
+    base: [u32; 3],
+    licm_on: bool,
+) -> [u32; 3] {
+    let mut d = translation_discriminators_with_water_licm(container, base, licm_on);
+    d[2] |= phase4b_container_bits(container);
+    d
+}
+
 /// Active runtime translation discriminators for shader & PSO cache keys.
 pub fn translation_discriminators() -> [u32; 3] {
     let mut d = pack_translation_discriminators_with_wide_mode(
@@ -350,6 +532,11 @@ pub fn translation_discriminators() -> [u32; 3] {
         | (u32::from(water_tile_append::on()) << 13)
         | (u32::from(water_light_writers::on()) << 14)
         | (u32::from(water_tile_append::local_plain()) << 15);
+    d[2] |= (u32::from(multi_wave_quad_on()) << 8)
+        | (u32::from(single_writer_on()) << 9)
+        | (u32::from(shader_licm_on()) << 10)
+        | (u32::from(wave_unpin_on()) << 11)
+        | (u32::from(guard_simp_on()) << 12);
     d
 }
 
@@ -529,7 +716,11 @@ fn wave_wide_limit() -> Option<usize> {
 /// light writers) to a decoded console `NativeProgram` before IR building. Shared by
 /// runtime [`translate`] and offline `victory translate`.
 pub fn patch_native(digest: &[u8; 16], native: &mut NativeProgram) -> Result<(), ShaderError> {
-    if lower::host_max_wave() != 32 {
+    let wave32 = lower::host_max_wave() == 32;
+    if water_patch_on() {
+        water_patch::rewrite(native, wave32);
+    }
+    if !wave32 {
         return Ok(());
     }
     if *digest == water_tile_append::CONTAINER_ID {
@@ -585,6 +776,21 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let (shader, wave) = emit_inner(c, native, p, st, io, res)?;
+    if let Some(t) = wave {
+        lower::record_wave_telemetry(t);
+    }
+    Ok(shader)
+}
+
+fn emit_inner(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<lower::WaveTelemetry>), ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -594,7 +800,7 @@ pub fn emit(
     // ([`ir::without_early_outs`]), which is what usually keeps the whole
     // body from being a block every lane runs.
     let stuck = match &original {
-        Ok((_, wave)) => *wave == Some(64),
+        Ok((_, wave)) => wave.and_then(|t| t.wave_size) == Some(64),
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
@@ -603,15 +809,24 @@ pub fn emit(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-        let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
+        let report = |what: &str, r: &Result<(HostShader, Option<lower::WaveTelemetry>), ShaderError>| {
             if why {
                 match r {
-                    Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
+                    Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {:?}", wave.and_then(|t| t.wave_size)),
                     Err(e) => eprintln!("WAVE64-RETRY {what}: {e}"),
                 }
             }
         };
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let done = |r: &Result<(HostShader, Option<lower::WaveTelemetry>), ShaderError>| {
+            matches!(r, Ok((_, wave)) if wave.and_then(|t| t.wave_size) != Some(64))
+        };
+        if lane_pairs_on() && is_lane_pairs_target(&c.digest) {
+            let paired = lane_pairs(c, native, p);
+            report("lane pairs", &paired);
+            if done(&paired) {
+                return paired;
+            }
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -649,7 +864,7 @@ pub fn emit(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
         }
@@ -662,7 +877,7 @@ pub fn emit(
         let wide_limit = wave_wide_limit();
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
-        let mut deep_heavy: Option<HostShader> = None;
+        let mut deep_heavy: Option<(HostShader, Option<lower::WaveTelemetry>)> = None;
         for exact in [true, false] {
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
@@ -673,18 +888,26 @@ pub fn emit(
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
-                    let again = emit_program(c, native, p, st, io, res);
+                    // Never let `VICTORY_MADE_SCALARS` unlock `without_skips(true)` for a shader
+                    // that otherwise falls through to barrier-free `local waves (wave=None)`.
+                    let base = lower::without_made(|| emit_program(c, native, p, st, io, res));
+                    let again = if made_scalars_on() && done(&base) {
+                        let opt = emit_program(c, native, p, st, io, res);
+                        if done(&opt) { opt } else { base }
+                    } else {
+                        base
+                    };
                     report("without skips, scalars followed", &again);
                     if let Ok((shader, wave)) = again
-                        && wave != Some(64)
+                        && wave.and_then(|t| t.wave_size) != Some(64)
                     {
                         // Huge deep-flattened DXIL (>180 KB) with cross-half barriers
                         // hangs Intel IGC for >240s; prefer barrier-free local waves
                         // when allowed and keep this exact form as fallback.
                         if !strict && local_on && !exact_only && shader.dxil.len() > 180_000 {
-                            deep_heavy = Some(shader);
+                            deep_heavy = Some((shader, wave));
                         } else {
-                            return Ok(shader);
+                            return Ok((shader, wave));
                         }
                     }
                 }
@@ -704,7 +927,7 @@ pub fn emit(
                         let again = widen(c, native, base, why, max_wide);
                         report("wave-wide branches", &again);
                         if done(&again) {
-                            return again.map(|(shader, _)| shader);
+                            return again;
                         }
                     }
                 }
@@ -722,7 +945,7 @@ pub fn emit(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local;
                     }
                 }
             }
@@ -730,7 +953,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -742,19 +965,19 @@ pub fn emit(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return local;
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
-        if let Some(shader) = deep_heavy {
-            return Ok(shader);
+        if let Some(deep) = deep_heavy {
+            return Ok(deep);
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
@@ -774,7 +997,6 @@ pub fn emit(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -788,7 +1010,7 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -804,7 +1026,7 @@ fn widen(
     p: &ir::Program,
     why: bool,
     max_wide: usize,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(HostShader, Option<lower::WaveTelemetry>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -833,7 +1055,7 @@ fn widen(
         // every lane runs, whose blocks the lowering names too)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
-            || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
+            || matches!(&r, Ok((_, wave)) if wave.and_then(|t| t.wave_size) == Some(64)) && !needs.is_empty();
         if !stuck {
             if why {
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide", wide.len());
@@ -858,6 +1080,46 @@ fn widen(
     }
 }
 
+/// Exact wave64-on-wave32 compute lowering via lane pairs (2 console lanes per host thread).
+fn lane_pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<lower::WaveTelemetry>), ShaderError> {
+    const REJECT: ShaderError = ShaderError::Unsupported {
+        offset: 0,
+        what: "lane pairs: not an LDS-free barrier-free wave64 compute program",
+    };
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return Err(REJECT);
+    };
+    let group: u32 = cs.threads.iter().product();
+    if group == 0 || !group.is_multiple_of(64) || cs.lds_bytes() > 0 {
+        return Err(REJECT);
+    }
+    let has_lds_or_barrier = p.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            i.name() == "s_barrier"
+                || (matches!(i.fields, crate::gfx10::Fields::Ds { .. })
+                    && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute")))
+        })
+    });
+    if has_lds_or_barrier {
+        return Err(REJECT);
+    }
+    let per_lane = structure::structure(p)?;
+    let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+        .collect();
+    let st = structure::structure_wide(p, &wide)?;
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::take_needs();
+    let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
+    lower::take_needs();
+    r
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -866,7 +1128,7 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(HostShader, Option<lower::WaveTelemetry>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -927,7 +1189,9 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    let licm = matches!(c.digest, water_light_writers::TILED | water_light_writers::LOCAL_LIGHTS)
+        && native.stage == HwStage::Cs && water_licm();
+    let l = lower::lower_with_water_licm(&lower::Parts {
         native,
         p,
         st,
@@ -937,8 +1201,8 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
-    let wave_size = l.wave_size;
+    }, licm)?;
+    let wave = l.wave_telemetry;
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -961,7 +1225,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
     };
-    Ok((shader, wave_size))
+    Ok((shader, wave))
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -1099,6 +1363,29 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn water_licm_discriminator_scopes_strictly_to_two_target_digests() {
+        let fake_dxbc = |digest: [u8; 16]| {
+            let mut out = vec![0u8; 32];
+            out[0..4].copy_from_slice(b"DXBC");
+            out[4..20].copy_from_slice(&digest);
+            out[24..28].copy_from_slice(&32u32.to_le_bytes());
+            out
+        };
+        let base = translation_discriminators();
+        let normal = fake_dxbc([0x11; 16]);
+        let tiled = fake_dxbc(water_light_writers::TILED);
+        let local = fake_dxbc(water_light_writers::LOCAL_LIGHTS);
+        assert!(!is_water_licm_target(&normal));
+        assert!(is_water_licm_target(&tiled));
+        assert!(is_water_licm_target(&local));
+        assert_eq!(translation_discriminators_with_water_licm(&normal, base, false), base);
+        assert_eq!(translation_discriminators_with_water_licm(&normal, base, true), base);
+        assert_eq!(translation_discriminators_with_water_licm(&tiled, base, false), base);
+        assert_ne!(translation_discriminators_with_water_licm(&tiled, base, true), base);
+        assert_ne!(translation_discriminators_with_water_licm(&local, base, true), base);
     }
     use super::container::SigElement;
     use super::shader::Shader;
@@ -3304,6 +3591,33 @@ mod barycentric_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn phase1_flags_isolate_translation_discriminators() {
+        let prev = super::TEST_PHASE1_FLAGS.replace(Some(0));
+        let base = super::translation_discriminators();
+        let all_bits = [
+            (super::P1_MULTI_WAVE_QUAD, 1u32 << 8),
+            (super::P1_SINGLE_WRITER, 1u32 << 9),
+            (super::P1_SHADER_LICM, 1u32 << 10),
+            (super::P1_WAVE_UNPIN, 1u32 << 11),
+            (super::P1_GUARD_SIMP, 1u32 << 12),
+        ];
+        for (flag, bit) in all_bits {
+            super::TEST_PHASE1_FLAGS.set(Some(flag));
+            let d = super::translation_discriminators();
+            assert_eq!(d[0], base[0]);
+            assert_eq!(d[1], base[1]);
+            assert_eq!(d[2], base[2] | bit);
+        }
+        // Phase 4B flags are per-container so global discriminators stay stable.
+        super::TEST_PHASE1_FLAGS.set(Some(
+            super::P4B_COUNTED_LOOPS | super::P4B_LANE_PAIRS | super::P4B_WATER_PATCH,
+        ));
+        assert_eq!(super::translation_discriminators(), base);
+        assert_eq!(super::phase4b_container_bits(&[]), 0);
+        super::TEST_PHASE1_FLAGS.set(prev);
     }
 
 }

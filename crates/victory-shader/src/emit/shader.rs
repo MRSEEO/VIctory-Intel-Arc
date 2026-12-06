@@ -270,6 +270,36 @@ impl Shader {
         }
     }
 
+    /// Rewrites a 64-lane compute shader without group memory into host Wave32
+    /// lane pairs (each host thread runs console lanes `n` and `n + 32`).
+    pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
+        let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let group = match (threads, self.wave_size, self.mesh) {
+            (Some(g), Some(64), None)
+                if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() =>
+            {
+                g
+            }
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves without group memory",
+                );
+            }
+        };
+        let counter = if group > 64 {
+            self.lds_dwords = 1;
+            Some((self.lds(), 0, mode))
+        } else {
+            None
+        };
+        self.m.pair_lanes(counter)?;
+        self.threads = Some([group / 2, 1, 1]);
+        self.wave_size = Some(32);
+        self.fixed_wave_lds = true;
+        self.flags |= flags::WAVE_OPS;
+        Ok(())
+    }
+
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
     /// space 3.
     pub fn lds(&mut self) -> V {
@@ -530,6 +560,14 @@ impl Shader {
                 && super::lower::wave_size_mode() == super::lower::WaveSizeMode::Auto
             {
                 self.wave_size = None;
+            }
+            if self.stage == HwStage::Cs && super::single_writer_on()
+                && self.m.elect_single_writer_stores() > 0
+            {
+                self.flags |= flags::WAVE_OPS;
+                if passes & super::bitcode::opt::DEAD != 0 {
+                    self.m.drop_dead();
+                }
             }
         }
     }

@@ -107,6 +107,11 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    #[cfg(windows)]
+    victory_hle::modules::placement::start();
+    // Before any other hook: `move_data` relocates original instructions before detours copy them.
+    #[cfg(windows)]
+    crate::subrender::recording_threads(&hash, image.base());
     // Configurable FPS unlock (`VICTORY_FRAME_INTERVAL_MS`, off when unset):
     // our frame clock ticks at that interval (`victory-gpu`) and the title's
     // byte-verified frame-rate reads follow (`VICTORY_TITLE_FPS` overrides it,
@@ -140,6 +145,8 @@ pub fn run(
         upscaler_override(&image);
         ffx_scale(&image);
     }
+    crate::hooks::install(&hash, image.base());
+    crate::heap_events::heap_events(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

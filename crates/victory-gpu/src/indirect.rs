@@ -43,6 +43,15 @@ pub(crate) fn compact_enabled() -> bool {
     })
 }
 
+/// Opt-in (`VICTORY_INDIRECT_COALESCE=1`, default `0`) indirect compaction
+/// coalescing: pools per-size UAV scratch buffers to eliminate steady-state
+/// `CreateCommittedResource` stalls, retains warm scratch on idle lists, and
+/// batches single-record split dispatches with safe UAV barrier ordering.
+pub(crate) fn coalesce_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_COALESCE").is_some_and(|v| v == "1"))
+}
+
 /// (`KLBF_TREE_FIX=1`, opt-in default `0`: `2^27` off, `2^30` on) Per-host-list
 /// indirect work budget as a power of two. Raises the cap from `2^27` to `2^30`
 /// so dense instanced vegetation lists do not exhaust the list budget and drop
@@ -68,6 +77,83 @@ const MAX_KEPT_SCRATCH_BYTES: u64 = 4 << 20;
 /// Maximum number of `batch_args`/`batch_counts` chunks (`144 KiB` each) kept
 /// across `HostList::reset`.
 const MAX_KEPT_BATCH_CHUNKS: usize = 2;
+const UAV_POOL_MAX_BYTES: u64 = 32 << 20;
+
+#[derive(Default)]
+struct UavBufferPool {
+    buckets: Vec<(u64, Vec<ID3D12Resource>)>,
+    total_bytes: u64,
+}
+
+impl UavBufferPool {
+    fn take(&mut self, alloc: u64) -> Option<ID3D12Resource> {
+        let key = alloc.max(512).next_multiple_of(512);
+        let (_, list) = self.buckets.iter_mut().find(|(k, v)| *k == key && !v.is_empty())?;
+        let buf = list.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(key);
+        SCRATCH_LIVE_BYTES.fetch_sub(key, std::sync::atomic::Ordering::Relaxed);
+        Some(buf)
+    }
+
+    fn give(&mut self, buf: ID3D12Resource, cap: u64) -> bool {
+        let key = cap.max(512).next_multiple_of(512);
+        if key > MAX_KEPT_SCRATCH_BYTES || self.total_bytes.saturating_add(key) > UAV_POOL_MAX_BYTES {
+            return false;
+        }
+        if let Some((_, list)) = self.buckets.iter_mut().find(|(k, _)| *k == key) {
+            list.push(buf);
+        } else {
+            self.buckets.push((key, vec![buf]));
+        }
+        self.total_bytes = self.total_bytes.saturating_add(key);
+        let live = SCRATCH_LIVE_BYTES.fetch_add(key, std::sync::atomic::Ordering::Relaxed) + key;
+        SCRATCH_PEAK_BYTES.fetch_max(live, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
+fn uav_pool() -> &'static std::sync::Mutex<UavBufferPool> {
+    static POOL: std::sync::Mutex<UavBufferPool> = std::sync::Mutex::new(UavBufferPool {
+        buckets: Vec::new(),
+        total_bytes: 0,
+    });
+    &POOL
+}
+
+fn alloc_uav_scratch(size: u64) -> Option<ID3D12Resource> {
+    if coalesce_enabled()
+        && let Some(buf) = uav_pool().lock().unwrap_or_else(|e| e.into_inner()).take(size)
+    {
+        return Some(buf);
+    }
+    host()?.uav_buffer(size)
+}
+
+fn return_uav_scratch(buf: ID3D12Resource, cap: u64) {
+    if coalesce_enabled() && uav_pool().lock().unwrap_or_else(|e| e.into_inner()).give(buf.clone(), cap) {
+        return;
+    }
+    crate::host::retire(buf);
+}
+
+pub(crate) fn drain_uav_pool() {
+    let drained: Vec<ID3D12Resource> = {
+        let mut pool = uav_pool().lock().unwrap_or_else(|e| e.into_inner());
+        if pool.total_bytes == 0 {
+            return;
+        }
+        SCRATCH_LIVE_BYTES.fetch_sub(pool.total_bytes, std::sync::atomic::Ordering::Relaxed);
+        pool.total_bytes = 0;
+        let mut out = Vec::new();
+        for (_, list) in &mut pool.buckets {
+            out.append(list);
+        }
+        out
+    };
+    for buf in drained {
+        crate::host::retire(buf);
+    }
+}
 
 fn next_scratch_alloc(prev: u64, size: u64, min_alloc: u64) -> u64 {
     let needed = size.max(min_alloc);
@@ -146,7 +232,7 @@ impl CompactionScratch {
     }
 
     fn take_landed_matching(&mut self, prefer: impl Fn(&CompactionScratch) -> bool) {
-        if self.tracked_bytes != 0 {
+        if self.tracked_bytes != 0 || coalesce_enabled() {
             return;
         }
         let mut spares = Self::spares().lock().unwrap_or_else(|e| e.into_inner());
@@ -166,7 +252,41 @@ impl CompactionScratch {
     }
 
     pub(crate) fn recycle_landed(&mut self) {
-        if self.tracked_bytes == 0 || self.stage_args.is_some() {
+        if self.tracked_bytes == 0 {
+            return;
+        }
+        if coalesce_enabled() {
+            let args = self.args.take();
+            let counts = self.counts.take();
+            let batch_args = std::mem::take(&mut self.batch_args);
+            let batch_counts = std::mem::take(&mut self.batch_counts);
+            let stage = [
+                self.stage_args.take(),
+                self.rec_costs.take(),
+                self.group_meta.take(),
+            ];
+            self.batch_used = 0;
+            self.update_scratch_accounting();
+            if let Some((buf, cap, _)) = args {
+                return_uav_scratch(buf, cap);
+            }
+            if let Some((buf, _)) = counts {
+                return_uav_scratch(buf, 512);
+            }
+            let args_chunk = u64::from(batch::BATCHES * batch::JOBS * batch::SLOT);
+            let counts_chunk = u64::from(batch::BATCHES * batch::JOBS * batch::COUNT_SLOT);
+            for buf in batch_args {
+                return_uav_scratch(buf, args_chunk);
+            }
+            for buf in batch_counts {
+                return_uav_scratch(buf, counts_chunk);
+            }
+            for (buf, _, _) in stage.into_iter().flatten() {
+                crate::host::retire(buf);
+            }
+            return;
+        }
+        if self.stage_args.is_some() {
             return;
         }
         self.reset();
@@ -187,14 +307,14 @@ impl CompactionScratch {
         }
         let prev = slot.as_ref().map_or(0, |(_, cap, _)| *cap);
         let alloc = next_scratch_alloc(prev, size, min_alloc);
-        Some((host()?.uav_buffer(alloc)?, alloc, D3D12_RESOURCE_STATE_COMMON))
+        Some((alloc_uav_scratch(alloc)?, alloc, D3D12_RESOURCE_STATE_COMMON))
     }
 
     fn prepare_compact(&self, args_bytes: u64) -> Option<CompactBuffers> {
         let args = Self::ensure_buf(&self.args, args_bytes, 64 << 10)?;
         let counts = match &self.counts {
             Some(counts) => counts.clone(),
-            None => (host()?.uav_buffer(512)?, D3D12_RESOURCE_STATE_COMMON),
+            None => (alloc_uav_scratch(512)?, D3D12_RESOURCE_STATE_COMMON),
         };
         Some(CompactBuffers { args, counts })
     }
@@ -247,9 +367,8 @@ impl CompactionScratch {
         let chunk = (self.batch_used / BATCHES) as usize;
         let idx = self.batch_used % BATCHES;
         if chunk == self.batch_args.len() {
-            let h = host()?;
-            let args = h.uav_buffer(u64::from(BATCHES * JOBS * SLOT))?;
-            let counts = h.uav_buffer(u64::from(BATCHES * JOBS * COUNT_SLOT))?;
+            let args = alloc_uav_scratch(u64::from(BATCHES * JOBS * SLOT))?;
+            let counts = alloc_uav_scratch(u64::from(BATCHES * JOBS * COUNT_SLOT))?;
             self.batch_args.push(args);
             self.batch_counts.push(counts);
         }
@@ -317,18 +436,26 @@ impl CompactionScratch {
         if let Some((_, state)) = self.counts.as_mut() {
             *state = D3D12_RESOURCE_STATE_COMMON;
         }
-        if self.batch_args.len() > MAX_KEPT_BATCH_CHUNKS {
-            for buf in self.batch_args.drain(MAX_KEPT_BATCH_CHUNKS..) {
-                crate::host::retire(buf);
-            }
-        }
-        if self.batch_counts.len() > MAX_KEPT_BATCH_CHUNKS {
-            for buf in self.batch_counts.drain(MAX_KEPT_BATCH_CHUNKS..) {
-                crate::host::retire(buf);
-            }
-        }
+        let extra_args: Vec<_> = if self.batch_args.len() > MAX_KEPT_BATCH_CHUNKS {
+            self.batch_args.drain(MAX_KEPT_BATCH_CHUNKS..).collect()
+        } else {
+            Vec::new()
+        };
+        let extra_counts: Vec<_> = if self.batch_counts.len() > MAX_KEPT_BATCH_CHUNKS {
+            self.batch_counts.drain(MAX_KEPT_BATCH_CHUNKS..).collect()
+        } else {
+            Vec::new()
+        };
         self.batch_used = 0;
         self.update_scratch_accounting();
+        let args_chunk = u64::from(batch::BATCHES * batch::JOBS * batch::SLOT);
+        let counts_chunk = u64::from(batch::BATCHES * batch::JOBS * batch::COUNT_SLOT);
+        for buf in extra_args {
+            return_uav_scratch(buf, args_chunk);
+        }
+        for buf in extra_counts {
+            return_uav_scratch(buf, counts_chunk);
+        }
     }
 
     fn allocated_bytes(&self) -> u64 {
@@ -3063,7 +3190,7 @@ void main() {
             (hits_ptr as *mut u32).write_volatile(0);
             std::ptr::write_bytes(read_cnt_ptr, 0xFF, 64);
 
-            let mut table = batch::Table::new(jobs_ptr, 0, 0, [10, 0, 0, 0]);
+            let mut table = batch::Table::new(jobs_ptr, 0, 0, [10, 0, 0, 0, 0, 0, 0, 0]);
             let p0 = table.place(10, 0, KIND_DISPATCH).unwrap();
             let p1 = table.place(10, 12, KIND_DISPATCH).unwrap();
             let p2 = table.place(10, 24, KIND_DISPATCH).unwrap();
@@ -3168,7 +3295,7 @@ void main() {
             std::ptr::write_bytes(budget_ptr, 0, 256);
             std::ptr::write_bytes(read_cnt_ptr, 0xAA, 64);
 
-            let mut table = batch::Table::new(jobs_ptr, 0, 0, [7, 0, 0, 0]);
+            let mut table = batch::Table::new(jobs_ptr, 0, 0, [7, 0, 0, 0, 0, 0, 0, 0]);
             assert!(table.place(7, 0, KIND_MESH).is_some());
             assert!(table.place(7, 16, KIND_MESH).is_some());
             assert!(table.place(7, 32, KIND_DRAW).is_some());
@@ -3279,7 +3406,7 @@ void main() {
             std::ptr::write_bytes(budget_ptr, 0, 256);
             std::ptr::write_bytes(read_ptr, 0xCC, 512);
 
-            let mut table = batch::Table::new(jobs_ptr, 0, 0, [7, 0, 0, 0]);
+            let mut table = batch::Table::new(jobs_ptr, 0, 0, [7, 0, 0, 0, 0, 0, 0, 0]);
             assert!(table.place(7, 0, KIND_MESH).is_some());
             assert!(table.place(7, 32, KIND_MESH).is_some());
             assert!(table.place(7, 64, KIND_MESH).is_some());
@@ -3470,7 +3597,7 @@ void main() {
             std::ptr::write_bytes(read_args_ptr, 0xEE, 256);
             std::ptr::write_bytes(read_cnt_ptr, 0xFF, 256);
 
-            let mut table = batch::Table::new(jobs_ptr, 0, 0, [11, 0, 0, 0]);
+            let mut table = batch::Table::new(jobs_ptr, 0, 0, [11, 0, 0, 0, 0, 0, 0, 0]);
             let p0 = table.place(11, 0, batch::KIND_SPLIT_DISPATCH).unwrap();
             let p1 = table.place(11, 12, batch::KIND_SPLIT_DISPATCH).unwrap();
             let p2 = table.place(11, 24, batch::KIND_SPLIT_DISPATCH).unwrap();
@@ -3647,5 +3774,26 @@ void main() {
         s.reset();
         assert_eq!(s.batch_used, 0);
         assert!(s.args.is_none());
+    }
+
+    #[test]
+    fn uav_buffer_pool_reuses_exact_size_and_supports_8_sources() {
+        assert_eq!(batch::SOURCES, 8);
+        assert_eq!(batch::job(7, 2, 1) & 0xF, 7);
+        assert_eq!((batch::job(7, 2, 1) >> 4) & 0xF, 2);
+        let Some(host) = host() else {
+            return;
+        };
+        let b1 = host.uav_buffer(64 << 10).expect("uav 64 KiB");
+        let raw1 = b1.as_raw();
+        let mut pool = UavBufferPool::default();
+        assert!(pool.give(b1, 64 << 10));
+        assert_eq!(pool.total_bytes, 64 << 10);
+        assert!(pool.take(128 << 10).is_none());
+        let popped = pool.take(64 << 10).expect("reuse 64 KiB");
+        assert_eq!(popped.as_raw(), raw1);
+        assert_eq!(pool.total_bytes, 0);
+        // Oversized buffer above `MAX_KEPT_SCRATCH_BYTES` is rejected cleanly.
+        assert!(!pool.give(popped, MAX_KEPT_SCRATCH_BYTES + 512));
     }
 }

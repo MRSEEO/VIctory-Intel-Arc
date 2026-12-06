@@ -24,6 +24,13 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+pub fn title_tls_index() -> Option<u32> {
+    let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    (index != u32::MAX).then_some(index)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -38,6 +45,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }
@@ -140,8 +148,14 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
 
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
 /// title code calls into it for the life of the process.
-fn near(base: usize, size: usize) -> Result<*mut u8> {
+pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
+    near_block(base, size, 4096)
+}
+
+/// `len` writable zeroed bytes within `rel32` reach of `[base, base + size)`.
+pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
+    let alloc_len = len.max(4096).next_multiple_of(4096);
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
         bail!("image too large for TLS thunks within rel32 reach");
@@ -157,7 +171,7 @@ fn near(base: usize, size: usize) -> Result<*mut u8> {
             let p = unsafe {
                 VirtualAlloc(
                     hint as *const c_void,
-                    4096,
+                    alloc_len,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_READWRITE,
                 )

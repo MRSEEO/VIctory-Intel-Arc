@@ -255,6 +255,9 @@ impl Output {
     }
 
     pub(crate) fn copy_to(&self, list: &HostList, title: This, destination: &ID3D12Resource) {
+        list.end_render_pass();
+        list.flush_pending_clears();
+        list.flush_buffer_barriers();
         crate::list::ensure_state(list, title, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
         list.keep(&self.packed);
         list.keep(&self.srv);

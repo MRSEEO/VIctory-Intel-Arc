@@ -49,9 +49,16 @@ static CPU_VISIBLE_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+static LAST_POOL_GATE_MS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static STAGING_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static POOL_BLOCK_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn tex_unjam_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_UNJAM").is_some_and(|v| v == "1"))
 }
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -301,6 +308,23 @@ pub(crate) fn note_staging_deferred() {
 
 pub(crate) fn take_staging_deferred() -> bool {
     STAGING_DEFERRED.replace(false)
+}
+
+pub(crate) fn note_pool_block_deferred() {
+    POOL_BLOCK_DEFERRED.set(true);
+}
+
+pub(crate) fn take_pool_block_deferred() -> bool {
+    POOL_BLOCK_DEFERRED.replace(false)
+}
+
+pub(crate) fn note_pool_gate_blocked() {
+    LAST_POOL_GATE_MS.store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
+}
+
+pub(crate) fn pool_gate_recently_blocked(window_ms: u64) -> bool {
+    let last = LAST_POOL_GATE_MS.load(Ordering::Relaxed);
+    last != 0 && crate::host::coarse_ms().saturating_sub(last) <= window_ms
 }
 
 pub(crate) fn upload_refused() -> bool {
@@ -957,6 +981,21 @@ mod tests {
         assert_eq!(soft_16g, (16_064 * MIB / 100) * 88); // ~13.80 GiB
         assert_eq!(hard_16g, (16_064 * MIB / 100) * 92); // ~14.43 GiB
         assert!(hard_16g > 14 * GIB && hard_16g <= (15_400 - 256) * MIB);
+    }
+
+    #[test]
+    fn pool_block_deferral_stays_distinct_from_staging_deferral() {
+        let _ = take_staging_deferred();
+        let _ = take_pool_block_deferred();
+        note_pool_block_deferred();
+        assert!(!take_staging_deferred());
+        assert!(take_pool_block_deferred());
+        assert!(!take_pool_block_deferred());
+        LAST_POOL_GATE_MS.store(0, Ordering::Relaxed);
+        assert!(!pool_gate_recently_blocked(2_000));
+        note_pool_gate_blocked();
+        assert!(pool_gate_recently_blocked(2_000));
+        LAST_POOL_GATE_MS.store(0, Ordering::Relaxed);
     }
 
     #[test]

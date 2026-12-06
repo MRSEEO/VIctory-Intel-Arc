@@ -501,8 +501,8 @@ enum Seen {
     Nothing,
     StaticTexture(usize, usize),
     WritableTexture(usize, usize),
-    PlacedStatic(usize, usize),
-    PlacedWritable(usize, usize),
+    PlacedStatic(usize, usize, u64),
+    PlacedWritable(usize, usize, u64),
     Buffer(usize, u64),
 }
 
@@ -722,10 +722,11 @@ impl State {
                         Some(buf_seen(view))
                     } else {
                         let copy = copy_of(r);
+                        let targets_ep = crate::resource::targets_epoch();
                         if is_static_texture(r) {
-                            Some(Seen::PlacedStatic(r, copy))
+                            Some(Seen::PlacedStatic(r, copy, targets_ep))
                         } else {
-                            Some(Seen::PlacedWritable(r, copy))
+                            Some(Seen::PlacedWritable(r, copy, targets_ep))
                         }
                     }
                 }
@@ -747,24 +748,19 @@ impl State {
         }
     }
 
-    fn copy_stands(&self, seen: Seen, handle: u64) -> bool {
+    fn copy_stands(&self, seen: Seen) -> bool {
         match seen {
             Seen::Nothing => true,
             Seen::StaticTexture(r, copy) => copy_of(r) == copy && is_static_texture(r),
             Seen::WritableTexture(r, copy) => copy_of(r) == copy,
-            Seen::PlacedStatic(r, copy) => crate::descriptor::view(handle).is_some_and(|view| {
-                matches!(
-                    crate::descriptor::host::placed_texture(&view),
-                    Some(View::Shader(p, _) | View::Unordered(p, _, _)) if p == r
-                ) && copy_of(r) == copy
+            Seen::PlacedStatic(r, copy, targets_ep) => {
+                targets_ep == crate::resource::targets_epoch()
+                    && copy_of(r) == copy
                     && is_static_texture(r)
-            }),
-            Seen::PlacedWritable(r, copy) => crate::descriptor::view(handle).is_some_and(|view| {
-                matches!(
-                    crate::descriptor::host::placed_texture(&view),
-                    Some(View::Shader(p, _) | View::Unordered(p, _, _)) if p == r
-                ) && copy_of(r) == copy
-            }),
+            }
+            Seen::PlacedWritable(r, copy, targets_ep) => {
+                targets_ep == crate::resource::targets_epoch() && copy_of(r) == copy
+            }
             Seen::Buffer(0, bgen) => bgen == self.any_buf_write_epoch,
             Seen::Buffer(ptr, bgen) => bgen == self.buf_gen(ptr),
         }
@@ -1186,6 +1182,7 @@ pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, and the frames the oldest due one has waited.
+pub(crate) static STREAM_QUEUE: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
@@ -1506,6 +1503,7 @@ impl State {
     }
 
     fn bind_targets_raw(&self, list: &HostList) {
+        list.end_render_pass();
         let Some(host) = crate::host::host() else { return };
         let rtvs: Vec<_> = self.bound_rtvs.iter()
             .map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref()))
@@ -1526,7 +1524,10 @@ impl State {
     fn begin_render_pass_for_draw(&self, list: &HostList) {
         list.flush_buffer_barriers();
         if list.render_pass_open() {
-            return;
+            if list.matches_open_render_pass(&self.bound_rtvs, self.bound_dsv.as_ref()) {
+                return;
+            }
+            list.end_render_pass();
         }
         if !list.uses_render_pass_for_views(&self.bound_rtvs, self.bound_dsv.is_some()) {
             list.flush_pending_clears();
@@ -1553,6 +1554,12 @@ impl State {
         });
         let dsv_ref = dsv_copy.as_ref().map(|(c, d, dm)| (c, *d, *dm));
         if !list.begin_render_pass_if_needed(&rtv_copies, dsv_ref) {
+            for &t in &self.targets {
+                list.init_if_needed(t as This);
+            }
+            if self.depth != 0 && self.depth_state == DEPTH_WRITE {
+                list.init_if_needed(self.depth as This);
+            }
             self.bind_targets_raw(list);
         }
     }
@@ -2076,6 +2083,12 @@ impl State {
             }
         } else if alias_pass {
             self.forget_host();
+        }
+        if compute {
+            // D3D12 forbids SetComputeRootSignature, SetComputeRoot*, and binding a compute PSO inside BeginRenderPass.
+            list.end_render_pass();
+            list.flush_pending_clears();
+            list.flush_buffer_barriers();
         }
         let l = &list.list;
         // Heaps first: a root signature with directly indexed heaps must be
@@ -2633,6 +2646,22 @@ impl State {
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
     const MIN_TEXTURE_PROGRESS: usize = 16;
 
+    fn bindless_pressure_interval_ms(hard_pressure: bool) -> u64 {
+        if hard_pressure { 250 } else { 500 }
+    }
+
+    fn bindless_reclaim_scan_limit(hard_pressure: bool) -> usize {
+        if hard_pressure { 512 } else { 256 }
+    }
+
+    fn bindless_evict_budget(critical_now: bool, _overshoot: u64) -> (u64, u64) {
+        if critical_now {
+            (120u64, 96u64 << 20)
+        } else {
+            (120u64, 64u64 << 20)
+        }
+    }
+
     fn texture_upload_time_exceeded(
         room: bool,
         uploaded_this_frame: usize,
@@ -2682,7 +2711,11 @@ impl State {
             settled_epoch: Option<u64>,
         }
         static BUDGET: std::sync::Mutex<Option<Budget>> = std::sync::Mutex::new(None);
+        use crate::profiler::Metric;
+        let diag = crate::profiler::stream_diag();
+        let note = |metric, value| { if diag { crate::profiler::add(metric, value); } };
         let Ok(mut budget) = BUDGET.try_lock() else {
+            note(Metric::StreamBusy, 1);
             return;
         };
         let frame = crate::frame::current();
@@ -2691,14 +2724,17 @@ impl State {
         }
         let budget = budget.as_mut().unwrap();
         if budget.deferred {
+            note(Metric::StreamDeferred, 1);
             return;
         }
         let queue_epoch = host.texture_queue_epoch();
         if budget.settled_epoch == Some(queue_epoch)
             && !crate::descriptor::host::has_remapped_or_reshown()
         {
+            note(Metric::StreamSettled, 1);
             return;
         }
+        note(Metric::StreamPass, 1);
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -2737,29 +2773,57 @@ impl State {
         // pressured/full afterward, proactively evict older heavy world textures
         // (`>= VICTORY_BINDLESS_EVICT_MIN_KB`, leaving small textures, UI, LUTs,
         // 3D volumes, arrays, and lightmaps untouched).
+        let unjam = crate::residency::tex_unjam_enabled();
         let vram_critical = crate::residency::vram_critical();
         let vram_pressured = crate::residency::vram_pressured();
         let hard_pressure = !room || vram_critical;
-        if hard_pressure || vram_pressured {
+        let pool_blocked_recent = unjam && crate::residency::pool_gate_recently_blocked(2_000);
+        if hard_pressure || vram_pressured || pool_blocked_recent {
             static LAST_ROTATE_MS: AtomicU64 = AtomicU64::new(0);
+            static FALLBACK_PHASE: AtomicU64 = AtomicU64::new(0);
             let now_ms = crate::host::now_ms();
             let prev = LAST_ROTATE_MS.load(Ordering::Relaxed);
-            let interval_ms = if hard_pressure { 600 } else { 1000 };
+            let interval_ms = Self::bindless_pressure_interval_ms(hard_pressure);
             if now_ms.saturating_sub(prev) >= interval_ms
                 && LAST_ROTATE_MS
                     .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
-                if !hard_pressure {
-                    // Under soft `vram_pressured()` with `room == true`, reclaim dead/stale
-                    // slots and idle pools before `!room` trips so live textures are never evicted.
-                    let (reclaimed_slots, reclaimed_bytes) = host.reclaim_stale_bindless(heap, 2048);
+                let reclaim_scan = Self::bindless_reclaim_scan_limit(hard_pressure);
+                let (reclaimed_slots, reclaimed_bytes) = host.reclaim_stale_bindless(heap, reclaim_scan);
+                let mut idle_cleaned = false;
+                if reclaimed_slots > 0 || hard_pressure {
                     crate::resource::let_go_idle();
+                    idle_cleaned = true;
                     crate::pool::room(memory);
-                    let fresh_mem = crate::host::host().and_then(|h| h.video_memory());
+                }
+                let fresh_mem = if reclaimed_slots > 0 || hard_pressure || pool_blocked_recent {
+                    crate::host::host().and_then(|h| h.video_memory())
+                } else {
+                    memory
+                };
+                if reclaimed_slots > 0 || hard_pressure || pool_blocked_recent {
                     crate::residency::refresh(fresh_mem);
                     room = crate::resource::room(fresh_mem);
-                    if reclaimed_slots > 0 {
+                }
+                if !hard_pressure {
+                    let (evicted_slots, evicted_bytes) =
+                        if pool_blocked_recent && reclaimed_bytes < (16 << 20) {
+                            let res = host.evict_bindless_lru(heap, frame, 180, 32 << 20, 32);
+                            if res.0 > 0 {
+                                if !idle_cleaned {
+                                    crate::resource::let_go_idle();
+                                }
+                                crate::pool::room(fresh_mem);
+                                let after_mem = crate::host::host().and_then(|h| h.video_memory());
+                                crate::residency::refresh(after_mem);
+                                room = crate::resource::room(after_mem);
+                            }
+                            res
+                        } else {
+                            (0, 0)
+                        };
+                    if reclaimed_slots > 0 || evicted_slots > 0 {
                         static LOGGED: AtomicU64 = AtomicU64::new(0);
                         let n = LOGGED.fetch_add(1, Ordering::Relaxed);
                         if n < 5 || n.is_multiple_of(30) {
@@ -2767,20 +2831,14 @@ impl State {
                                 frame,
                                 reclaimed_slots,
                                 reclaimed_mib = reclaimed_bytes >> 20,
-                                evicted_slots = 0u32,
-                                evicted_mib = 0u64,
+                                evicted_slots,
+                                evicted_mib = evicted_bytes >> 20,
                                 waiting = census[0],
                                 "reclaimed bindless textures to relieve soft VRAM pressure"
                             );
                         }
                     }
                 } else {
-                    let (reclaimed_slots, reclaimed_bytes) = host.reclaim_stale_bindless(heap, 4096);
-                    crate::resource::let_go_idle();
-                    crate::pool::room(memory);
-                    let fresh_mem = crate::host::host().and_then(|h| h.video_memory());
-                    crate::residency::refresh(fresh_mem);
-                    room = crate::resource::room(fresh_mem);
                     let critical_now = !room || crate::residency::vram_critical();
                     let overshoot = crate::resource::texture_budget_bytes().map_or(0, |budget| {
                         crate::resource::KINDS[1]
@@ -2788,42 +2846,38 @@ impl State {
                             .saturating_add(crate::tiles::given_total())
                             .saturating_sub(budget)
                     });
-                    let (min_age, target_bytes) = if critical_now {
-                        (120u64, (128u64 << 20).max(overshoot.saturating_add(96u64 << 20)))
-                    } else {
-                        (120u64, 64u64 << 20)
-                    };
+                    let (min_age, tick_target) = Self::bindless_evict_budget(critical_now, overshoot);
                     let (evicted_slots, evicted_bytes) =
-                        if critical_now && reclaimed_bytes < target_bytes / 2 {
-                            let mut res = host.evict_bindless_lru(heap, frame, min_age, target_bytes, 512);
-                            if critical_now && res.1 < target_bytes / 2 {
-                                let rem = target_bytes.saturating_sub(res.1);
-                                let fallback_min = crate::resource::bindless_evict_min_bytes().min(128 << 10);
-                                let fallback = host.evict_bindless_lru_with_min_bytes(
+                        if critical_now && reclaimed_bytes < tick_target / 2 {
+                            const MAX_EVICT_SLOTS_PER_TICK: usize = 64;
+                            let mut res = host.evict_bindless_lru(
+                                heap,
+                                frame,
+                                min_age,
+                                tick_target,
+                                MAX_EVICT_SLOTS_PER_TICK,
+                            );
+                            if critical_now && res.0 == 0 {
+                                let phase = FALLBACK_PHASE.fetch_add(1, Ordering::Relaxed);
+                                let base_min = crate::resource::bindless_evict_min_bytes();
+                                let (fb_age, fb_min) = if phase.is_multiple_of(2) {
+                                    (90, base_min.min(128 << 10))
+                                } else {
+                                    (120, base_min.min(64 << 10))
+                                };
+                                res = host.evict_bindless_lru_with_min_bytes(
                                     heap,
                                     frame,
-                                    90,
-                                    rem,
-                                    512,
-                                    fallback_min,
+                                    fb_age,
+                                    tick_target,
+                                    MAX_EVICT_SLOTS_PER_TICK,
+                                    fb_min,
                                 );
-                                res = (res.0 + fallback.0, res.1.saturating_add(fallback.1));
-                            }
-                            if critical_now && res.1 < target_bytes / 2 {
-                                let rem = target_bytes.saturating_sub(res.1);
-                                let fallback_min = crate::resource::bindless_evict_min_bytes().min(64 << 10);
-                                let fallback = host.evict_bindless_lru_with_min_bytes(
-                                    heap,
-                                    frame,
-                                    120,
-                                    rem,
-                                    512,
-                                    fallback_min,
-                                );
-                                res = (res.0 + fallback.0, res.1.saturating_add(fallback.1));
                             }
                             if res.0 > 0 {
-                                crate::resource::let_go_idle();
+                                if !idle_cleaned {
+                                    crate::resource::let_go_idle();
+                                }
                                 crate::pool::room(fresh_mem);
                                 let after_mem = crate::host::host().and_then(|h| h.video_memory());
                                 crate::residency::refresh(after_mem);
@@ -2888,7 +2942,11 @@ impl State {
         // initial scene load (>= 12k due -> 32 ms, >= 6k -> 16 ms), then hold steady-state
         // streaming strictly at `VICTORY_TEXTURE_STAGE_MS` (8 ms) so cutscenes/gameplay
         // never burn 50 ms/frame on normal ~3-4k streaming churn.
-        let total_due = census[1];
+        let total_due = if unjam {
+            crate::descriptor::host::last_active_due()
+        } else {
+            census[1]
+        };
         let span = if total_due >= 10_000 {
             span.max(std::time::Duration::from_millis(32))
         } else if total_due >= 4_000 {
@@ -2922,7 +2980,15 @@ impl State {
         HEAP_TEXTURES_BREAKDOWN[2].fetch_add(tex_started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let remaining = span.saturating_sub(budget.elapsed);
         let upload_started = std::time::Instant::now();
+        if diag {
+            STREAM_QUEUE[6].store(span.as_millis() as u64, Ordering::Relaxed);
+            STREAM_QUEUE[7].store(per_frame, Ordering::Relaxed);
+            STREAM_QUEUE[8].store(frame, Ordering::Relaxed);
+            note(Metric::StreamSetupUs, (upload_started-tex_started).as_micros() as u64);
+        }
+        let mut visited = 0;
         let mut scans_past_cap = 0usize;
+        let mut pool_blocked = 0u32;
         let probe_cap = span / 4;
         let mut probe_elapsed = std::time::Duration::ZERO;
         let mut probes_skipped = false;
@@ -2939,13 +3005,16 @@ impl State {
                     scans_past_cap,
                 )
             {
+                note(if budget.bytes >= per_frame { Metric::StreamByteCap } else { Metric::StreamTimeCap }, 1);
                 budget.deferred = true;
                 break;
             }
+            visited += 1;
             if upload_elapsed >= remaining {
                 scans_past_cap += 1;
             }
             if is_probe && probe_elapsed >= probe_cap {
+                note(Metric::StreamProbeSkip, 1);
                 probes_skipped = true;
                 continue;
             }
@@ -3014,6 +3083,7 @@ impl State {
             }
             let Some(raw_view) = crate::descriptor::view(handle) else {
                 if !crate::residency::admit_texture_pass(already_resident) {
+                    note(Metric::StreamAdmission, 1);
                     break;
                 }
                 let _ = host.mirror(index, handle, true);
@@ -3031,8 +3101,11 @@ impl State {
                 let len =
                     crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc))
                         .unwrap_or(1);
+                let start = diag.then(std::time::Instant::now);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                if let Some(start) = start { note(Metric::StreamMappedUs, start.elapsed().as_micros() as u64); }
                 if mapped == 0 {
+                    note(Metric::StreamUnmapped, 1);
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go after `AWAY_MS`.
                     host.texture_slot_gone(index);
@@ -3043,6 +3116,7 @@ impl State {
                 placed_mapped = Some((mapped, len));
                 if mapped < len {
                     if mapped <= host.texture_slot_mapped(index) {
+                        note(Metric::StreamPartialWait, 1);
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
@@ -3067,13 +3141,26 @@ impl State {
             // Gate new host texture creation / staging on pareto-residency commit &
             // VRAM reserve after `mapped == 0` reclamation has run.
             if !crate::residency::admit_texture_pass(already_resident) {
+                note(Metric::StreamAdmission, 1);
                 break;
             }
             let _ = crate::residency::take_staging_deferred();
+            let _ = crate::residency::take_pool_block_deferred();
             let placed = crate::descriptor::host::placed_texture(&raw_view);
             if crate::residency::take_staging_deferred() || crate::residency::upload_refused() {
+                note(Metric::StreamStageBlock, 1);
                 host.texture_slot_later(index, write, frame, most);
                 break;
+            }
+            if unjam && crate::residency::take_pool_block_deferred() {
+                note(Metric::StreamStageBlock, 1);
+                host.texture_slot_later(index, write, frame, most);
+                refused += 1;
+                pool_blocked += 1;
+                if pool_blocked >= 32 {
+                    break;
+                }
+                continue;
             }
             let resource = match placed.as_ref().or(Some(&raw_view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
@@ -3087,8 +3174,19 @@ impl State {
                 .as_ref()
                 .is_some_and(crate::texture::title_written);
             if crate::residency::take_staging_deferred() || crate::residency::upload_refused() {
+                note(Metric::StreamStageBlock, 1);
                 host.texture_slot_later(index, write, frame, most);
                 break;
+            }
+            if unjam && crate::residency::take_pool_block_deferred() {
+                note(Metric::StreamStageBlock, 1);
+                host.texture_slot_later(index, write, frame, most);
+                refused += 1;
+                pool_blocked += 1;
+                if pool_blocked >= 32 {
+                    break;
+                }
+                continue;
             }
             if !title_fills {
                 // a render target, a depth or unordered access texture: the host's own
@@ -3116,11 +3214,13 @@ impl State {
                 span,
                 scans_past_cap,
             ) {
+                note(Metric::StreamTimeCap, 1);
                 budget.deferred = true;
                 break;
             }
             // Skip an oversized texture when remaining budget still fits smaller ones.
             if budget.bytes != 0 && reserve > per_frame.saturating_sub(budget.bytes) {
+                note(Metric::StreamOversize, 1);
                 continue;
             }
             budget.bytes = budget.bytes.saturating_add(reserve);
@@ -3169,6 +3269,7 @@ impl State {
             } else {
                 HEAP_TEXTURES_BREAKDOWN[1].fetch_add(1, Ordering::Relaxed);
                 let _ = crate::residency::take_staging_deferred();
+                let _ = crate::residency::take_pool_block_deferred();
                 crate::texture::SPECULATIVE.with(|s| s.set(true));
                 readable_resolved(list, sampled.kind, placed.as_ref(), &raw_view);
                 crate::texture::SPECULATIVE.with(|s| s.set(false));
@@ -3176,8 +3277,20 @@ impl State {
                 // so it retries once commit/VRAM headroom recovers, without exposing
                 // unuploaded placed-pool mips in the live descriptor heap.
                 if crate::residency::take_staging_deferred() || crate::residency::upload_refused() {
+                    note(Metric::StreamStageBlock, 1);
                     budget.bytes = budget.bytes.saturating_sub(reserve);
                     break;
+                }
+                if unjam && crate::residency::take_pool_block_deferred() {
+                    note(Metric::StreamStageBlock, 1);
+                    budget.bytes = budget.bytes.saturating_sub(reserve);
+                    host.texture_slot_later(index, write, frame, most);
+                    refused += 1;
+                    pool_blocked += 1;
+                    if pool_blocked >= 32 {
+                        break;
+                    }
+                    continue;
                 }
                 // Publish the host SRV only after the GPU `CopyTextureRegion` finishes
                 // so in-flight frames and earlier command lists never sample uncopied
@@ -3212,6 +3325,7 @@ impl State {
                     && !host.has_pending_publish(index)
                     && !host.texture_slot_made_from(index, handle)
                 {
+                    note(Metric::StreamTiledWait, 1);
                     host.texture_slot_later(index, write, frame, most);
                     continue;
                 }
@@ -3266,6 +3380,10 @@ impl State {
         // work during scene transitions never starves texture uploads to 0.
         let upload_elapsed = upload_started.elapsed();
         let total_elapsed = tex_started.elapsed();
+        note(Metric::StreamSelected, due_len as u64);
+        note(Metric::StreamVisited, visited);
+        note(Metric::StreamNoRoom, refused as u64);
+        note(Metric::StreamServeUs, upload_elapsed.as_micros() as u64);
         budget.elapsed += upload_elapsed;
         budget.deferred |= budget.bytes >= per_frame || budget.elapsed >= span;
         if !budget.deferred && !probes_skipped && due_len < 4096 {
@@ -3654,7 +3772,7 @@ impl State {
             None
         };
         let ran = if let Some(hp) = prepared
-            && let Ok(l6) = list.list.cast::<ID3D12GraphicsCommandList6>()
+            && let Some(l6) = list.list6.as_ref()
         {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -3745,7 +3863,7 @@ impl State {
         TABLE_MEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
         let (hit, hit_epoch, depth_hit) = match self.entry_memo.get(&key).copied() {
             Some((e, depth, seen))
-                if e == self.seen_epoch(seen) && self.copy_stands(seen, handle) =>
+                if e == self.seen_epoch(seen) && self.copy_stands(seen) =>
             {
                 (true, e, depth)
             }
@@ -4433,6 +4551,21 @@ impl State {
                             host.constant_at(index, 0, 0);
                             continue;
                         }
+                        if crate::heapfeed::holds(address, u64::from(size))
+                            && let Some(shadow) =
+                                crate::heapfeed::copy_holding(address, u64::from(size))
+                        {
+                            let gpu = shadow.gpu(address);
+                            if gpu.is_multiple_of(256)
+                                && shadow.left(address) >= u64::from(size).next_multiple_of(256)
+                            {
+                                list.keep(&shadow.buffer);
+                                list.buffer_state(&shadow.buffer, crate::host::BUFFER_READ);
+                                host.constant_at(index, gpu, size);
+                                crate::heapfeed::note_cbv_in_place();
+                                continue;
+                            }
+                        }
                         if let Some(gpu) = list.place_cbv(address as usize, size as usize) {
                             host.constant_at(index, gpu, size);
                             continue;
@@ -4441,7 +4574,7 @@ impl State {
                             host.make_null(index);
                             continue;
                         };
-                        list.defer_fill(to, address as *const u8, size as usize);
+                        list.defer_fill_table(to, address as *const u8, size as usize);
                         host.constant_at(index, gpu, size);
                     }
                     Some(view) => {
@@ -5765,13 +5898,12 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
-    use windows::core::Interface;
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
+        && let Some(l1) = list.list1.as_ref()
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
@@ -6958,9 +7090,9 @@ mod tests {
         let _ = st.current_epoch();
 
         let static_tex = Seen::StaticTexture(0x1001, 0);
-        let placed_static = Seen::PlacedStatic(0x1002, 0);
+        let placed_static = Seen::PlacedStatic(0x1002, 0, 1);
         let writable_tex = Seen::WritableTexture(0x2001, 0);
-        let placed_writable = Seen::PlacedWritable(0x2002, 0);
+        let placed_writable = Seen::PlacedWritable(0x2002, 0, 1);
         let buf_a: usize = 0xA000;
         let buf_b: usize = 0xB000;
         let seen_buf_a = Seen::Buffer(buf_a, st.buf_gen(buf_a));
@@ -6994,7 +7126,7 @@ mod tests {
         assert_ne!(st.seen_epoch(writable_tex), e_writable);
         assert_ne!(st.seen_epoch(placed_writable), e_writable);
         assert_eq!(st.seen_epoch(seen_buf_a), e_buf_a);
-        assert!(st.copy_stands(seen_buf_a, 0));
+        assert!(st.copy_stands(seen_buf_a));
         assert_eq!(st.seen_epoch(seen_buf_b), e_buf_b);
         assert_eq!(st.seen_epoch(seen_buf_unknown), e_buf_unk);
         assert_eq!(st.seen_epoch(seen_nothing), e_nothing);
@@ -7006,13 +7138,13 @@ mod tests {
         //    buffer B, static texture, writable texture, and Nothing ALL survive!
         let e_writable2 = st.seen_epoch(writable_tex);
         st.bump_buf_gen(buf_a);
-        assert!(!st.copy_stands(seen_buf_a, 0));
+        assert!(!st.copy_stands(seen_buf_a));
         assert!(!vm_filter(&st, vm_a));
         assert_ne!(st.seen_epoch(seen_buf_unknown), e_buf_unk);
         assert!(!vm_filter(&st, vm_unk));
 
         assert_eq!(st.seen_epoch(seen_buf_b), e_buf_b);
-        assert!(st.copy_stands(seen_buf_b, 0));
+        assert!(st.copy_stands(seen_buf_b));
         assert!(vm_filter(&st, vm_b));
         assert_eq!(st.seen_epoch(static_tex), e_static);
         assert_eq!(st.seen_epoch(writable_tex), e_writable2);
@@ -7111,5 +7243,15 @@ mod tests {
         HEAP_TEXTURES_BREAKDOWN[2].fetch_add(250, Ordering::Relaxed);
         assert_eq!(take_heap_textures_breakdown(), (11, 3, 5, 250));
         assert_eq!(take_heap_textures_breakdown(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn bindless_pressure_policy_caps_per_tick_work() {
+        assert_eq!(State::bindless_pressure_interval_ms(false), 500);
+        assert_eq!(State::bindless_pressure_interval_ms(true), 250);
+        assert_eq!(State::bindless_reclaim_scan_limit(false), 256);
+        assert_eq!(State::bindless_reclaim_scan_limit(true), 512);
+        assert_eq!(State::bindless_evict_budget(false, 512 << 20), (120, 64 << 20));
+        assert_eq!(State::bindless_evict_budget(true, 512 << 20), (120, 96 << 20));
     }
 }

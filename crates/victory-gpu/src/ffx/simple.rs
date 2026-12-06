@@ -187,6 +187,9 @@ pub(super) fn record(
         let d = input.GetDesc();
         [d.Width as u32, d.Height]
     };
+    list.end_render_pass();
+    list.flush_pending_clears();
+    list.flush_buffer_barriers();
     list.keep(&heap);
     let constants = [
         render[0],

@@ -1136,6 +1136,7 @@ mod tests {
         }
         let (texture, _, _) = make_placed_bc7(128, 128, 8, true);
         let copy = crate::resource::host_copy(texture).unwrap();
+        copy.needs_init.store(false, Release);
         assert!(workers(&host.device));
 
         PAUSE_WORKERS.store(true, Release);

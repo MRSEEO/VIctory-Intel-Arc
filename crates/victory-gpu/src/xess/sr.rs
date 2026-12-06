@@ -549,6 +549,9 @@ pub(crate) fn dispatch(
 ) -> u32 {
     let instance = contexts().as_ref().and_then(|map| map.get(&(handle_raw as usize)).cloned());
     let Some(instance) = instance else { return ERROR_PARAMETER };
+    list.end_render_pass();
+    list.flush_pending_clears();
+    list.flush_buffer_barriers();
     let mut inst = instance.lock().unwrap_or_else(|e| e.into_inner());
 
     let resolve_in = |slot: usize| {

@@ -26,7 +26,7 @@ While the upstream forks primarily targeted high-VRAM AMD RDNA3/4 and NVIDIA RTX
 | Document | Contents |
 | :--- | :--- |
 | **[docs/ROADMAP.md](docs/ROADMAP.md)** | **What is completed vs. what still needs fixing**, prioritized engineering tasks, and high-impact PR ideas |
-| **Complete technical changelog** ([docs/ARC_A580_PORT_LOG.md](docs/ARC_A580_PORT_LOG.md)) | Full engineering log (Phases 1–5, Batches 1–2B & F-1/F-2, Batch E-2) and live telemetry on Intel Arc A580 8 GB |
+| **Complete technical changelog** ([docs/ARC_A580_PORT_LOG.md](docs/ARC_A580_PORT_LOG.md)) | Full engineering log (Phases 1–5, Wave 6A–6D) and live telemetry on Intel Arc A580 8 GB ([Dec 5–6 session report](docs/ARC_A580_SESSION_2026-12-05.md)) |
 | **[docs/ARC_A580_SHADER_PLAN.md](docs/ARC_A580_SHADER_PLAN.md)** | Breakdown of remaining `0x80070057` hardware-limited pipelines, `warm-bad.txt` IGC hangs, and RT/BVH plan |
 | **[docs/GUIDE.md](docs/GUIDE.md)** | Step-by-step build, official DLL placement, shader pre-build, launch options, and troubleshooting guide |
 | **[docs/architecture.md](docs/architecture.md)** | High-level crate architecture (`victory-gpu`, `victory-shader`, `victory-hle`, `victory-loader`, `victory-formats`) |
@@ -46,12 +46,12 @@ Tested on **Intel Arc A580 8 GB (`0x8086:0x56A2`, driver `32.0.101.9175`, ReBAR 
 | **Windows 10 Agility SDK &amp; DXC 1.8/1.9** | ✅ Passes | Explicit `ID3D12SDKConfiguration1::CreateDeviceFactory` + title/host SM 6.6 root-signature serialization; rejects legacy Win10 DXC 1.7 |
 | **1M Descriptor Heap &amp; 2048 Sampler Heap** | ✅ Passes | Clamped `1,000,000` CBV/SRV/UAV heap (`indexed_slots`), `STRIDE_CBV` + `VIEW_INTEGER\|VIEW_SIGNED` (`STRIDE_ABI_VERSION=3`), 2048 sampler heap |
 | **Intro, Menus &amp; 2D UI Composition** | ✅ Passes | 30 fps, retail 72-byte `PresentX` plane composition, sharp 2D UI (`VICTORY_TEXTURE_MAX_DIM=1024`), optional `--no-intro` (`VICTORY_SKIP_INTRO=1`) |
-| **Live 3D Frame Rate & Stability** | ✅ Passes | **0 TDRs / 0 crashes** through 3,540+ frames (`12.0–13.6 fps` cutscenes, **6.5–6.9 fps** heavy outdoor/boat scene in `175331.log`); `CS_AliasRead` + `VICTORY_RENDER_PASS=0` + `Batch E-2` |
-| **3D Geometry, Props &amp; Outfits** | ✅ Passes | Walls, ceilings, foliage, props, outfits, and terrain intact (`VICTORY_EMPTY_CONSTANTS=null`, `VICTORY_VIEW_BYTES`, `VICTORY_HEAP_SYNC`, `VICTORY_VIEW_GUARD`, `d16` buffers, placed 2D/3D UAVs) |
-| **Bindless Texture Streaming (8 GB VRAM)** | ✅ Passes | `tiles.rs` levels-on-demand + COPY-queue `texture/ahead` + `VICTORY_TEXTURE_BUDGET_MB=3200` keep scenes hydrated without blinking (`DXGI Dedicated 6.3–6.6 GiB`, `Shared 3.5–3.9 GiB`) |
+| **Live 3D Frame Rate & Stability** | ✅ Passes | **0 TDRs / 0 crashes / 0 visual artifacts** across full cutscene, port/boat, and open world (`19.65` med / **`20.70` peak fps** cutscenes, **`14.10–14.60` fps** port/boat, **`11.65–14.10` fps** open world in `233036.log`); 8 subrender threads + `VICTORY_HEAPFEED=1` (`174 MiB` fed heap, `11.3k` in-place CBVs/f) + `VICTORY_FORMAT_VIEWS=1` |
+| **3D Geometry, Props &amp; Outfits** | ✅ Passes | Walls, ceilings, foliage, props, outfits, ocean water, and terrain intact (`VICTORY_EMPTY_CONSTANTS=null`, `VICTORY_VIEW_BYTES`, `VICTORY_HEAP_SYNC`, `VICTORY_VIEW_GUARD`, `VICTORY_BARRIER_TEX=1`, `VICTORY_WATER_PATCH=1`, `d16` buffers, placed 2D/3D UAVs) |
+| **Bindless Texture Streaming (8 GB VRAM)** | ✅ Passes | `tiles.rs` levels-on-demand + COPY-queue `texture/ahead` + `slotfree` + `VICTORY_TEXTURE_BUDGET_MB=3200` + `VICTORY_TEX_UNJAM=1` (`DXGI Dedicated 6.1–6.2 GiB`, `Shared 3.5–4.3 GiB`) |
 | **Intel XeSS-SR (XMX) &amp; XeLL** | ✅ Passes | Live XMX hardware upscaling (`960x540 -> 1920x1080` Performance, `result=0`) + XeLL low-latency markers (`--features xess`) |
-| **Per-PSO Cache &amp; Precompiled `0x1c8`/`0x218`** | ✅ Passes | Atomic 256-shard `.pso` cache (`Get Cached Blob`) + 4-shard `--prebuild-fast` + `VICTORY_PRECOMPILED_PSO=1` (`75aa418`, `0` pending warm) |
-| **Automated Test Suite &amp; CI Checks** | ✅ Passes | `258+` `victory-shader` + `360/361` `victory-gpu` (`1` pre-existing host `igdext` RAM check, `1` ignored); `0` clippy warnings; `cargo xtask policy` passing |
+| **Per-PSO Cache &amp; Precompiled `0x1c8`/`0x218`** | ✅ Passes | Atomic 256-shard `.pso` cache (`Get Cached Blob`) + 4-shard `--prebuild-fast` + `VICTORY_PRECOMPILED_PSO=1` (`0` pending warm, `2,674/2,674` CS validated on DXC 1.9) |
+| **Automated Test Suite &amp; CI Checks** | ✅ Passes | `271+` `victory-shader`, `387` `victory-gpu`, `17` `victory-hle xmem` passed; `0` clippy warnings (`default` &amp; `--features xess`); `cargo xtask policy` passing |
 
 ### Known Issues &amp; What Still Needs Fixing
 
@@ -59,7 +59,7 @@ Full details and concrete engineering tasks live in **[docs/ROADMAP.md](docs/ROA
 
 | Issue | Current Impact | Tracking Link |
 | :--- | :--- | :--- |
-| **Outdoor / Boat Scene GPU &amp; CPU Hotspots (~6.5–6.9 fps)** | Main heavy outdoor bottleneck is water compute `5dc3b25986622949` (`38.5 ms` in `F#3540`), `915ed81ea580a276` (`~6–8 ms`), and host `draw_encode`/`sync_heaps` work across `3.5k–3.9k` draws | [Roadmap — Priority 1](docs/ROADMAP.md#priority-1--further-frame-rate-optimization-outdoorboat-scene--host-cpu) |
+| **Open-World CPU Submit &amp; Legacy Barrier Overhead (~11.6–14.1 fps)** | Phase 1–6D lifted cutscenes `12.8 -> 19.65 fps` (+53.5%) and port/open-world `6.5 -> 11.6–14.1 fps` (water compute `5dc3b259` down `38.5 -> 2.9–4.2 ms`), leaving legacy `ResourceBarrier` + host submit work as the next frontier (target for native Enhanced Barriers / `D3D12MA`) | [Roadmap — Priority 1](docs/ROADMAP.md#priority-1--further-frame-rate-optimization-outdoorboat-scene--host-cpu) |
 | **Dark Shadowed Interiors (No Hardware RT/BVH)** | RT/BVH shaders are intentionally disabled on Intel without BVH (`VICTORY_BVH_BUILDER=0`); indirect lighting relies on `VICTORY_AMBIENT=0.5` | [Roadmap — Priority 3](docs/ROADMAP.md#priority-3--multi-gpu-testing--ray-tracing--bvh-future) |
 | **Hardware-Limited `0x80070057` Pipelines (`37` refused / `2` untranslated)** | On Xe-HPG: `AtomicInt64OnTypedResourceSupported == FALSE` (alpha-prepass pairs + `CS_VisHair`), Wave64 LDS lane regions, and FP64 water computes | [Shader Recovery Plan — Group 2](docs/ARC_A580_SHADER_PLAN.md#group-2--driver-0x80070057-e_invalidarg-pipeline-refusals-31-remaining-on-arc-a580) |
 | **5 `warm-bad.txt` + `CS_ShadowRenderTiled` IGC Hangs** | Quarantined because Intel IGC hits multi-minute compile times under `SIMD32` GRF spilling; needs DXIL/CFG size reduction | [Shader Recovery Plan — Group 1](docs/ARC_A580_SHADER_PLAN.md#group-1--intel-igc-multi-minute-hangs--compile-time-guards-warm-badtxt--cs_shadowrendertiled) |

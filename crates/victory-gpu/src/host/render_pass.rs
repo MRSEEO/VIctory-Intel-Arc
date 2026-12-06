@@ -551,10 +551,22 @@ impl HostList {
         rtvs: &[(Option<Arc<HostTexture>>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)],
         has_dsv: bool,
     ) -> bool {
-        enabled()
-            && self.list4.is_some()
-            && (!rtvs.is_empty() || has_dsv)
-            && rtvs.iter().all(|(c, _)| c.is_some())
+        if !enabled()
+            || self.list4.is_none()
+            || (rtvs.is_empty() && !has_dsv)
+            || !rtvs.iter().all(|(c, _)| c.is_some())
+        {
+            return false;
+        }
+        for i in 0..rtvs.len() {
+            let a = rtvs[i].0.as_ref().unwrap().texture.as_raw() as usize;
+            for (other, _) in &rtvs[i + 1..] {
+                if other.as_ref().unwrap().texture.as_raw() as usize == a {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Returns `true` when `BeginRenderPass` is active for these bound host views.
@@ -564,10 +576,22 @@ impl HostList {
         rtvs: &[(Option<ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)],
         has_dsv: bool,
     ) -> bool {
-        enabled()
-            && self.list4.is_some()
-            && (!rtvs.is_empty() || has_dsv)
-            && rtvs.iter().all(|(r, _)| r.is_some())
+        if !enabled()
+            || self.list4.is_none()
+            || (rtvs.is_empty() && !has_dsv)
+            || !rtvs.iter().all(|(r, _)| r.is_some())
+        {
+            return false;
+        }
+        for i in 0..rtvs.len() {
+            let a = rtvs[i].0.as_ref().unwrap().as_raw() as usize;
+            for (other, _) in &rtvs[i + 1..] {
+                if other.as_ref().unwrap().as_raw() as usize == a {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Returns `true` if a render pass is currently open with the exact same
@@ -861,8 +885,18 @@ impl HostList {
             let ro_depth = flags.contains(D3D12_DSV_FLAG_READ_ONLY_DEPTH);
             let ro_stencil = !has_stencil || flags.contains(D3D12_DSV_FLAG_READ_ONLY_STENCIL);
             let single_subresource = tex_desc.DepthOrArraySize == 1 && tex_desc.MipLevels == 1;
-            (copy, desc, tex_desc, has_stencil, ro_depth, ro_stencil, single_subresource)
+            let resolved_fmt = resolve_depth_format(view_fmt);
+            (copy, desc, tex_desc, has_stencil, ro_depth, ro_stencil, single_subresource, resolved_fmt)
         });
+        if dsv_info
+            .as_ref()
+            .is_some_and(|(_, _, _, has_stencil, ro_depth, ro_stencil, _, _)| {
+                *has_stencil && *ro_depth != *ro_stencil
+            })
+        {
+            self.flush_pending_clears();
+            return false;
+        }
 
         let mut matched_rtvs: [Option<PendingRtvClear>; 8] = [const { None }; 8];
         let mut extra_matched_rtvs: Vec<Option<PendingRtvClear>> = Vec::new();
@@ -887,10 +921,19 @@ impl HostList {
                     } else {
                         extra_matched_rtvs[*idx - 8].is_some()
                     };
-                    !already
-                        && c.as_ref()
-                            .is_some_and(|rc| rc.texture.as_raw() as usize == clr_raw)
-                        && rtv_desc_eq(d, &clr.desc)
+                    if already {
+                        return false;
+                    }
+                    let Some(rc) = c.as_ref() else {
+                        return false;
+                    };
+                    if rc.texture.as_raw() as usize != clr_raw || !rtv_desc_eq(d, &clr.desc) {
+                        return false;
+                    }
+                    // SAFETY: live D3D12 texture resource.
+                    let tex_fmt = unsafe { rc.texture.GetDesc() }.Format;
+                    let rtv_fmt = d.map(|vd| vd.Format).filter(|f| f.0 != 0).unwrap_or(tex_fmt);
+                    !is_typeless_dxgi(clr.clear_format) && clr.clear_format == rtv_fmt
                 }) {
                     if slot < 8 {
                         matched_rtvs[slot] = Some(clr);
@@ -905,10 +948,12 @@ impl HostList {
             for clr in all_dsvs {
                 let clr_raw = clr.copy.texture.as_raw() as usize;
                 let matches = dsv_info.as_ref().is_some_and(
-                    |(dsv_copy, dsv_desc, _, has_stencil, ro_depth, ro_stencil, _)| {
+                    |(dsv_copy, dsv_desc, _, has_stencil, ro_depth, ro_stencil, _, resolved_fmt)| {
                         let dsv_owned = dsv_desc.cloned();
                         dsv_copy.texture.as_raw() as usize == clr_raw
                             && dsv_desc_same_subresource(&dsv_owned, &clr.desc)
+                            && !is_typeless_dxgi(clr.clear_format)
+                            && clr.clear_format == *resolved_fmt
                             && (!*ro_depth || (clr.flags & 1) == 0)
                             && ((!*ro_stencil && *has_stencil) || (clr.flags & 2) == 0)
                             && matched_dsv.is_none()
@@ -971,7 +1016,7 @@ impl HostList {
         }
 
         let ds_desc = dsv_info.map(
-            |(dsv_copy, dsv_desc, tex_desc, has_stencil, ro_depth, ro_stencil, single_subresource)| {
+            |(dsv_copy, dsv_desc, tex_desc, has_stencil, ro_depth, ro_stencil, single_subresource, _)| {
                 let was_uninit = if !ro_depth || (!ro_stencil && has_stencil) {
                     dsv_copy.needs_init.swap(false, Ordering::AcqRel)
                 } else {
@@ -1515,5 +1560,68 @@ mod tests {
         for r in [rt_color as This, rt_transient, ds_title] {
             drop_test_host_texture(r);
         }
+    }
+
+    #[test]
+    fn render_pass_closes_cleanly_before_discard_and_aliasing() {
+        let _mode = TestModeGuard::set(RenderPassMode::Auto);
+        let Some(host) = host() else {
+            return;
+        };
+        let probe = host.new_list().expect("probe");
+        if probe.list4.is_none() {
+            probe.close();
+            return;
+        }
+        probe.close();
+
+        let rt_a = test_texture_2d(16, 16, 28, 1, 1);
+        let rt_b = test_texture_2d(16, 16, 28, 1, 1);
+        let placed_tex = test_texture_2d(16, 16, 28, 1, 0);
+        let copy_a = host_copy(rt_a).expect("copy_a");
+        let copy_b = host_copy(rt_b).expect("copy_b");
+        let copy_placed = host_copy(placed_tex).expect("copy_placed");
+
+        let list = host.new_list().expect("list");
+        let _ = list.ensure_states_batched(&[(rt_a, 0x4), (rt_b, 0x4)]);
+        assert!(list.begin_render_pass_if_needed(&[(Some(copy_a.clone()), None)], None));
+        assert!(list.render_pass_open());
+
+        // `init_if_needed` (`DiscardResource`) must end any active render pass first.
+        copy_b.needs_init.store(true, Ordering::Release);
+        list.init_if_needed(rt_b);
+        assert!(!list.render_pass_open());
+
+        // Committed RT skips illegal ALIASING barrier cleanly.
+        copy_b.needs_init.store(true, Ordering::Release);
+        list.init_placed_for_upload(rt_b, false);
+
+        // Re-open pass, then `init_placed_for_upload` on a pooled placed texture must end it cleanly.
+        assert!(list.begin_render_pass_if_needed(&[(Some(copy_a.clone()), None)], None));
+        assert!(list.render_pass_open());
+        if copy_placed.pool_block.is_some() {
+            copy_placed.needs_init.store(true, Ordering::Release);
+            list.init_placed_for_upload(placed_tex, false);
+            assert!(!list.render_pass_open());
+        } else {
+            list.end_render_pass();
+        }
+
+        // Duplicate RTV slots must fall back cleanly without opening a render pass.
+        assert!(!list.begin_render_pass_if_needed(
+            &[(Some(copy_a.clone()), None), (Some(copy_a.clone()), None)],
+            None,
+        ));
+        assert!(!list.render_pass_open());
+
+        list.close();
+        host.execute(&[&list]);
+        assert!(
+            unsafe { host.device.GetDeviceRemovedReason() }.is_ok(),
+            "device must stay healthy after DiscardResource/ALIASING interleaving with RenderPass"
+        );
+        drop_test_host_texture(rt_a);
+        drop_test_host_texture(rt_b);
+        drop_test_host_texture(placed_tex);
     }
 }

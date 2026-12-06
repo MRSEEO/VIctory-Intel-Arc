@@ -34,9 +34,15 @@ pub mod dxgi;
 #[cfg(windows)]
 pub mod ffx;
 pub mod fence;
+#[cfg(windows)]
+mod finals;
 pub mod frame;
 #[cfg(windows)]
+pub mod heapfeed;
+#[cfg(windows)]
 mod host;
+#[cfg(windows)]
+mod formatviews;
 #[cfg(windows)]
 pub(crate) mod igdext;
 #[cfg(windows)]
@@ -50,6 +56,8 @@ pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod pool;
+#[cfg(windows)]
+mod poolheap;
 #[cfg(windows)]
 mod primitive;
 #[cfg(windows)]
@@ -72,6 +80,12 @@ mod memory;
 mod shadow;
 pub mod signature;
 #[cfg(windows)]
+pub mod slotfree;
+#[cfg(windows)]
+mod staging;
+#[cfg(windows)]
+pub mod streamed;
+#[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
 mod texback;
@@ -84,7 +98,10 @@ mod turbo;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod alias_pool;
 mod wc;
+#[cfg(windows)]
+pub mod wcheap;
 #[cfg(all(windows, feature = "xess"))]
 pub mod xess;
 
@@ -98,7 +115,8 @@ pub use watch::{
     writing as kernel_will_write,
 };
 #[cfg(windows)]
-pub use wc::title_memory_protection;
+pub use alias_pool::{MappedPages, mapped_pages_from, title_memory_reservation};
+pub use wc::{title_execute_read, title_memory_protection};
 
 /// True once at least one 3D world frame (`draws >= 500`) has been presented.
 #[cfg(windows)]

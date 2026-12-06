@@ -6,11 +6,17 @@
 #[cfg(windows)]
 mod bink;
 mod census;
+#[cfg(windows)]
+mod heap_events;
+#[cfg(windows)]
+mod hooks;
 mod inspect;
 #[cfg(windows)]
 mod prebuild;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod subrender;
 mod translate;
 
 use std::path::PathBuf;

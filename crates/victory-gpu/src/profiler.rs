@@ -64,7 +64,50 @@ pub(crate) enum Metric {
     WorkerSweepUs,
     WorkerExecListsUs,
     WorkerPostSubmitUs,
+    StreamPass,
+    StreamBusy,
+    StreamDeferred,
+    StreamSettled,
+    StreamSelected,
+    StreamVisited,
+    StreamProbeSkip,
+    StreamTimeCap,
+    StreamByteCap,
+    StreamOversize,
+    StreamNoRoom,
+    StreamAdmission,
+    StreamStageBlock,
+    StreamUnmapped,
+    StreamPartialWait,
+    StreamTiledWait,
+    StreamScanUs,
+    StreamLockUs,
+    StreamSortUs,
+    StreamSetupUs,
+    StreamServeUs,
+    StreamMappedUs,
+    ShadowRefresh,
+    ShadowZero,
+    ShadowRefreshUs,
+    ShadowZeroUs,
+    ShadowRequested,
+    ShadowCopied,
+    SubmitLockUs,
+    FrontReadonlySkipped,
+    SubmitFrontUs,
+    SubmitListsUs,
+    SubmitFlushUs,
+    ViewReadNs,
+    ViewWriteNs,
+    ViewReadSamples,
+    ViewWriteSamples,
+
     Count,
+}
+
+pub(crate) fn stream_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STREAM_DIAG").as_deref() == Ok("1"))
 }
 
 const N: usize = Metric::Count as usize;
@@ -548,6 +591,28 @@ fn emit_report(
     let w_exec_ms = us_ms(Metric::WorkerExecListsUs);
     let w_post_ms = us_ms(Metric::WorkerPostSubmitUs);
     let w_tot_ms = w_cs_ms + w_pre_ms + w_exec_ms + w_post_ms;
+    if stream_diag() {
+        use Metric::*;
+        let [fresh, retry, recheck, partial, overdue, slot, span_ms, cap_bytes, sample_frame] =
+            std::array::from_fn(|i| crate::draw::STREAM_QUEUE[i].load(Relaxed));
+        let _ = writeln!(out, "  stream_queue(last heap sample frame={sample_frame}) total={q_all} due={q_due} due_fresh={fresh} due_retry={retry} due_recheck={recheck} due_partial={partial} partial_all={} looks_nonzero_unmapped_incl_rechecks={} oldest_write_age_frames={} max_overdue_frames={overdue} overdue_slot={slot} cap_ms={span_ms} cap_MiB={:.1}",
+            crate::draw::HEAP_TEXTURES_QUEUE[3].load(Relaxed), crate::draw::HEAP_TEXTURES_QUEUE[2].load(Relaxed),
+            crate::draw::HEAP_TEXTURES_QUEUE[4].load(Relaxed), cap_bytes as f64 / 1048576.0);
+        let _ = writeln!(out, "  stream_work(/frame) passes={:.1} busy_lock_skips={:.1} deferred_frame_skips={:.1} settled_skips={:.1} selected={:.1} visited={:.1} probe_skips={:.1}",
+            cnt(StreamPass),cnt(StreamBusy),cnt(StreamDeferred),cnt(StreamSettled),cnt(StreamSelected),cnt(StreamVisited),cnt(StreamProbeSkip));
+        let _ = writeln!(out, "  stream_limits(/frame) time_stops={:.1} byte_stops={:.1} oversized_skips={:.1} no_room_slots={:.1} admission_stops={:.1} staging_stops={:.1} unmapped={:.1} partial_no_growth={:.1} tiled_unshown={:.1}",
+            cnt(StreamTimeCap),cnt(StreamByteCap),cnt(StreamOversize),cnt(StreamNoRoom),cnt(StreamAdmission),cnt(StreamStageBlock),cnt(StreamUnmapped),cnt(StreamPartialWait),cnt(StreamTiledWait));
+        let _ = writeln!(out, "  stream_time(ms/frame) setup={:.2} (queue_lock={:.2} census={:.2} order={:.2}) serve={:.2} (mapping_checks={:.2})",
+            us_ms(StreamSetupUs),us_ms(StreamLockUs),us_ms(StreamScanUs),us_ms(StreamSortUs),us_ms(StreamServeUs),us_ms(StreamMappedUs));
+        let _ = writeln!(out, "  stream_submit(ms/frame) submit_lock_acquire={:.2} front={:.2} lists={:.2} flush={:.2} front_readonly_ranges_skipped={:.1}",
+            us_ms(SubmitLockUs), us_ms(SubmitFrontUs), us_ms(SubmitListsUs), us_ms(SubmitFlushUs), cnt(FrontReadonlySkipped));
+        let avg_ns = |ns, samples| d.acc[ns as usize] as f64 / d.acc[samples as usize].max(1) as f64;
+        let _ = writeln!(out, "  descriptor_view_lock(sampled 1/256 per thread) read_samples={} read_mean_ns={:.0} write_samples={} write_mean_ns={:.0}",
+            d.acc[ViewReadSamples as usize], avg_ns(ViewReadNs, ViewReadSamples),
+            d.acc[ViewWriteSamples as usize], avg_ns(ViewWriteNs, ViewWriteSamples));
+        let _ = writeln!(out, "  shadow_refresh(/frame) calls={:.1} zero_copy={:.1} requested_MiB={:.2} copied_MiB={:.2} total_ms={:.2} zero_copy_ms={:.2}",
+            cnt(ShadowRefresh),cnt(ShadowZero),cnt(ShadowRequested)/1048576.0,cnt(ShadowCopied)/1048576.0,us_ms(ShadowRefreshUs),us_ms(ShadowZeroUs));
+    }
     let _ = writeln!(out, "[CPU {cpu_prep_ms:.1} ms + WAIT {wait_total_ms:.1} ms]");
     let _ = writeln!(
         out,

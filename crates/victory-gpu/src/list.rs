@@ -349,7 +349,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _)) => {
+            list.reopen_if_needed();
+            Some(list)
+        }
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -399,7 +402,10 @@ fn host_for_recording() -> Option<crate::host::HostList> {
         taken
     };
     let (host, made) = match idle {
-        Some(Idle(list, _)) => (list, false),
+        Some(Idle(list, _)) => {
+            list.reopen_if_needed();
+            (list, false)
+        }
         None => match crate::host::host().map(|h| h.new_list()) {
             Some(Ok(list)) => (list, true),
             failed => {
@@ -455,7 +461,7 @@ pub(crate) fn recycle_tagged(items: Vec<(Detached, bool)>, landed: bool) -> (u64
     let mut to_keep = Vec::new();
     let mut drop_us = 0u64;
     let mut dropped = 0u64;
-    for (Detached { host, _uploads, _state }, was_ran) in items {
+    for (Detached { mut host, _uploads, _state }, was_ran) in items {
         let d_started = std::time::Instant::now();
         let mut did_drop = !_uploads.is_empty();
         drop(_uploads);
@@ -471,6 +477,9 @@ pub(crate) fn recycle_tagged(items: Vec<(Detached, bool)>, landed: bool) -> (u64
         if bury_lag {
             crate::host::retire(host.take_held());
         } else if !keep {
+            if crate::indirect::coalesce_enabled() {
+                host.recycle_indirect_landed();
+            }
             drop(host.take_held());
             did_drop = true;
         }
@@ -530,15 +539,21 @@ fn keep_idle_all(hosts: Vec<crate::host::HostList>) -> (u64, u64) {
         }
         let take = room.min(IDLE_PUSH_BATCH);
         let mut ready = Vec::with_capacity(take);
+        let coalesce = crate::indirect::coalesce_enabled();
         for mut host in iter.by_ref().take(take) {
-            host.recycle_indirect_landed();
+            if coalesce {
+                host.recycle_indirect_scratch();
+            } else {
+                host.recycle_indirect_landed();
+            }
             if vram_tight {
                 host.trim_indirect_scratch();
             }
-            // Reset ONCE here on the reaper: leaves the D3D12 list OPEN and clean
-            // so `fresh_list()` / `host_for_recording()` can hand it straight to
-            // recording without a second `Close()` + `Reset()`.
-            host.reset();
+            // Reset ONCE here on the reaper: under per-list allocators leaves the
+            // D3D12 list OPEN; under `VICTORY_SHARED_ALLOCATORS=1` releases the
+            // old lease and leaves the list closed until the recording thread opens
+            // it onto its own frame-local allocator (`reopen_if_needed`).
+            host.reset_for_idle();
             let (d3d_us, clear_us) = crate::host::HostList::take_last_reset_phases();
             d3d_reset_us += d3d_us;
             clear_held_us += clear_us;
@@ -564,6 +579,11 @@ fn keep_idle_all(hosts: Vec<crate::host::HostList>) -> (u64, u64) {
         for host in &mut overflow_hosts {
             host.recycle_indirect_landed();
         }
+        if crate::indirect::coalesce_enabled() {
+            for Idle(host, _) in &mut overflow_idle {
+                host.recycle_indirect_landed();
+            }
+        }
         crate::reaper::dispose_overflow((overflow_hosts, overflow_idle));
     }
     let total_us = total_started.elapsed().as_micros() as u64;
@@ -572,7 +592,7 @@ fn keep_idle_all(hosts: Vec<crate::host::HostList>) -> (u64, u64) {
 
 #[cfg(windows)]
 pub(crate) fn trim_idle(max_count: usize, max_bytes: u64) {
-    let dropped: Vec<Idle> = {
+    let mut dropped: Vec<Idle> = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while idle.0.len() > max_count || idle.1 > max_bytes {
@@ -585,6 +605,14 @@ pub(crate) fn trim_idle(max_count: usize, max_bytes: u64) {
         }
         out
     };
+    if crate::indirect::coalesce_enabled() {
+        for Idle(host, _) in &mut dropped {
+            host.recycle_indirect_landed();
+        }
+        if crate::residency::vram_critical() {
+            crate::indirect::drain_uav_pool();
+        }
+    }
     drop(dropped);
     if max_count < IDLE_STATES_MAX {
         let trimmed: Vec<crate::draw::State> = {
@@ -1271,6 +1299,66 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
+/// Performs a GPU-side copy when either side lies inside the fed graphics heap.
+#[cfg(windows)]
+fn copy_fed(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
+    if len == 0 || !(crate::heapfeed::holds(dst, len) || crate::heapfeed::holds(src, len)) {
+        return false;
+    }
+    let (Some(from), Some(to), Some(host)) = (
+        crate::shadow::find(src, len),
+        crate::shadow::find(dst, len),
+        crate::host::host(),
+    ) else {
+        return false;
+    };
+    if from.left(src) < len || to.left(dst) < len {
+        return false;
+    }
+    from.refresh(list, src, len);
+    to.refresh(list, dst, len);
+    to.gpu_writes(list, dst, len, crate::host::WriteOrigin::PlacedCopy);
+    let (at, into) = (from.offset(src), to.offset(dst));
+    list.end_render_pass();
+    if std::sync::Arc::ptr_eq(&from, &to) {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+        };
+        let Some(through) = host.uav_buffer(len) else {
+            return false;
+        };
+        list.buffer_state(&from.buffer, crate::host::BUFFER_READ);
+        list.flush_buffer_barriers();
+        // SAFETY: open list, live buffers retained until submission finishes.
+        unsafe {
+            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &through,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        list.buffer_state(&to.buffer, COPY_DEST);
+        list.flush_buffer_barriers();
+        // SAFETY: open list, non-overlapping transition completed above.
+        unsafe {
+            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+        }
+        list.buffer_state(&to.buffer, crate::host::BUFFER_READ);
+        list.keep(&through);
+    } else {
+        list.buffer_state(&from.buffer, crate::host::BUFFER_READ);
+        list.buffer_state(&to.buffer, COPY_DEST);
+        list.flush_buffer_barriers();
+        // SAFETY: open list, distinct live buffers retained by refresh/gpu_writes.
+        unsafe {
+            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+        }
+        list.buffer_state(&to.buffer, crate::host::BUFFER_READ);
+    }
+    true
+}
+
 /// A copy of title buffer memory recorded on `list`: executed on the GPU at
 /// its place in the list ([`crate::host::HostList::place_copy`]) when backed
 /// by a host copy, otherwise deferred to submission-time CPU `Step::Copy`.
@@ -1279,7 +1367,9 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    if !list.place_copy(to as usize, from as usize, len) {
+    if !copy_fed(list, to as u64, from as u64, len as u64)
+        && !list.place_copy(to as usize, from as usize, len)
+    {
         list.defer_copy(to, from, len);
     }
     with_state(this, |_, s| s.copied());
@@ -2192,6 +2282,54 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    if crate::alias_pool::owned(data as usize, bytes as usize) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        let copy = crate::shadow::find(data as u64, bytes)
+            .filter(|s| s.owned() && s.left(data as u64) >= bytes);
+        let mut title = dst.footprint;
+        title.offset = 0;
+        let Some(copy) = copy.filter(|c| {
+            title == footprint
+                && c.offset(data as u64)
+                    .is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
+        }) else {
+            return Err("alias-pool GPU-owned read_back incompatible footprint/alignment");
+        };
+        list.end_render_pass();
+        list.flush_pending_clears();
+        if let Some(src_copy) = crate::resource::made_copy(src.resource) {
+            src_copy.note_read();
+        }
+        list.twin_use(src.resource, false, false);
+        if crate::texture::title_written(&texture) {
+            crate::texture::upload(list, src.resource, &texture);
+        }
+        ensure_state(list, src.resource, COPY_SOURCE);
+        list.keep(&copy.buffer);
+        list.buffer_state(&copy.buffer, COPY_DEST);
+        list.flush_buffer_barriers();
+        let mut from = src;
+        from.resource = texture.as_raw().cast_const().cast();
+        let mut to = dst;
+        to.resource = copy.buffer.as_raw().cast_const().cast();
+        title.offset = copy.offset(data as u64);
+        to.footprint = title;
+        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        // SAFETY: open list, live texture in COPY_SOURCE, live owned GPU buffer in COPY_DEST.
+        unsafe {
+            list.list.CopyTextureRegion(
+                (&raw const to).cast(),
+                0,
+                0,
+                0,
+                (&raw const from).cast(),
+                host_box,
+            );
+        }
+        list.buffer_state(&copy.buffer, crate::host::BUFFER_READ);
+        crate::alias_pool::note_on_card_copy();
+        return Ok(());
+    }
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     list.end_render_pass();
     list.flush_pending_clears();
@@ -2261,10 +2399,9 @@ extern "system" fn resolve(
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+            D3D12_RESOLVE_MODE_AVERAGE,
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -2325,7 +2462,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(&to, dst_sub, &from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else if let Some(list1) = list.list1.as_ref() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -2517,13 +2654,17 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
-        if len > 0 && !list.place_copy(dst as usize, src as usize, len) {
+        if len > 0
+            && !copy_fed(list, dst, src, len as u64)
+            && !list.place_copy(dst as usize, src as usize, len)
+        {
             list.defer(move || {
                 if crate::texture::committed(src as *const u8, len)
                     && crate::texture::committed(dst as *const u8, len)
                 {
                     // SAFETY: both ranges are committed title memory.
                     unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                    crate::heapfeed::layer_wrote(dst as usize, len);
                 }
             });
         }
@@ -3163,12 +3304,123 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+/// Whether `barrier_groups` translates whole-resource `GROUP_TEXTURE` layout
+/// transitions into legacy `HostList::transition` barriers (`VICTORY_BARRIER_TEX=0`
+/// disables for A/B). Required when `async compute off` (`subrender`) merges
+/// compute/graphics passes that sample UAV/RTV outputs bindlessly.
+#[cfg(windows)]
+fn barrier_tex_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_TEX").is_none_or(|v| v != "0"))
+}
+
+/// Maps a DX12 Enhanced Barrier `D3D12_BARRIER_LAYOUT` (+ target access bits)
+/// to a non-`COMMON` legacy `D3D12_RESOURCE_STATES` mask. Returns `None` for
+/// `UNDEFINED` / `DISPLAYED` or `COMMON` without explicit access so ULC
+/// compression is preserved.
+#[cfg(windows)]
+fn barrier_layout_state(layout: u32, access: u32) -> Option<u32> {
+    const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+    const ACCESS_DEPTH_READ: u32 = 0x40;
+    const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+    const ACCESS_COPY_DEST: u32 = 0x400;
+    const ACCESS_COPY_SOURCE: u32 = 0x800;
+    const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    let read_mask = |acc: u32| -> u32 {
+        let mut s = 0u32;
+        if acc & ACCESS_DEPTH_READ != 0 {
+            s |= 0x20;
+        }
+        if acc & ACCESS_SHADER_RESOURCE != 0 {
+            s |= SHADER_RESOURCE;
+        }
+        if acc & ACCESS_COPY_SOURCE != 0 {
+            s |= 0x800;
+        }
+        s
+    };
+    match layout {
+        // COMMON / DIRECT_QUEUE_COMMON / COMPUTE_QUEUE_COMMON: only translate
+        // explicit non-COMMON target accesses so ULC decompression is never forced.
+        0 | 18 | 24 => {
+            if access == 0 || access == ACCESS_NO_ACCESS {
+                None
+            } else if access & ACCESS_UNORDERED_ACCESS != 0 {
+                Some(0x8)
+            } else if access & ACCESS_COPY_DEST != 0 {
+                Some(0x400)
+            } else {
+                let s = read_mask(access);
+                (s != 0).then_some(s)
+            }
+        }
+        // GENERIC_READ / DIRECT_QUEUE_GENERIC_READ / COMPUTE_QUEUE_GENERIC_READ
+        1 | 19 | 25 => {
+            let s = read_mask(access);
+            Some(if s != 0 { s } else { SHADER_RESOURCE })
+        }
+        2 => Some(0x4),            // RENDER_TARGET
+        3 | 20 | 26 => Some(0x8),  // UNORDERED_ACCESS (any/direct/compute)
+        4 => Some(0x10),           // DEPTH_STENCIL_WRITE
+        5 => Some(if access & ACCESS_SHADER_RESOURCE != 0 {
+            0x20 | SHADER_RESOURCE
+        } else {
+            0x20
+        }), // DEPTH_STENCIL_READ
+        6 | 21 | 27 => Some(SHADER_RESOURCE), // SHADER_RESOURCE (any/direct/compute)
+        7 | 22 | 28 => Some(0x800),           // COPY_SOURCE
+        8 | 23 | 29 => Some(0x400),           // COPY_DEST
+        9 => Some(0x2000),                    // RESOLVE_SOURCE
+        10 => Some(0x1000),                   // RESOLVE_DEST
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn is_whole_subresource_range(
+    sub: [u32; 6],
+    copy: Option<&crate::resource::HostTexture>,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    };
+    const ALL_SUBRESOURCES: u32 = u32::MAX;
+    if sub[1] == 0 {
+        if sub[0] == ALL_SUBRESOURCES {
+            return true;
+        }
+        if sub[0] == 0
+            && let Some(copy) = copy
+        {
+            // SAFETY: live host texture.
+            let d = unsafe { copy.texture.GetDesc() };
+            let non_ds = (d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) == 0;
+            let one_slice = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                || d.DepthOrArraySize <= 1;
+            return non_ds && d.MipLevels <= 1 && one_slice;
+        }
+        return false;
+    }
+    if sub[0] == 0
+        && sub[2] == 0
+        && sub[4] == 0
+        && let Some(copy) = copy
+    {
+        // SAFETY: live host texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        let non_ds = (d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) == 0;
+        let all_slices = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            || sub[3] >= u32::from(d.DepthOrArraySize);
+        let all_planes = non_ds || sub[5] >= 2;
+        return sub[1] >= u32::from(d.MipLevels) && all_slices && all_planes;
+    }
+    false
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+/// global barriers with layouts instead of states.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -3184,15 +3436,223 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         list.end_render_pass();
         list.flush_pending_clears();
         list.flush_buffer_barriers();
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+            D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            D3D12_RESOURCE_STATES, ID3D12Resource,
+        };
+        use windows::core::Interface;
+        let pool_on = crate::poolheap::enabled();
+        let tex_on = barrier_tex_enabled();
+        let mut need_aliasing = false;
+        let mut discard_targets: Vec<(This, u32)> = Vec::new();
+        let mut tex_moves: Vec<(This, u32)> = Vec::new();
+        let mut twin_ops: Vec<(This, bool)> = Vec::new();
+        if (pool_on || tex_on) && !groups.is_null() {
+            const MOST_GROUPS: usize = 256;
+            const MOST_RECORDS: usize = 1024;
+            const GROUP_TEXTURE: u32 = 1;
+            const GROUP_BUFFER: u32 = 2;
+            const LAYOUT_UNDEFINED: u32 = u32::MAX;
+            const FLAG_DISCARD: u32 = 1;
+            #[repr(C)]
+            struct Group {
+                kind: u32,
+                count: u32,
+                records: *const u8,
+            }
+            #[repr(C)]
+            struct BufferRecord {
+                sync: [u32; 2],
+                access: [u32; 2],
+                resource: usize,
+                offset: u64,
+                size: u64,
+            }
+            #[repr(C)]
+            struct TextureRecord {
+                sync: [u32; 2],
+                access: [u32; 2],
+                layout: [u32; 2],
+                resource: usize,
+                sub: [u32; 6],
+                flags: u32,
+                _pad: u32,
+            }
+            const _: () = assert!(size_of::<Group>() == 16);
+            const _: () = assert!(size_of::<BufferRecord>() == 40);
+            const _: () = assert!(size_of::<TextureRecord>() == 64);
+            let n_groups = (count as usize).min(MOST_GROUPS);
+            // SAFETY: title passes `count` contiguous `D3D12_BARRIER_GROUP` structs.
+            let slice = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), n_groups) };
+            for g in slice {
+                if g.count == 0 || g.records.is_null() {
+                    continue;
+                }
+                let n = (g.count as usize).min(MOST_RECORDS);
+                match g.kind {
+                    GROUP_TEXTURE => {
+                        // SAFETY: title passes `g.count` `D3D12_TEXTURE_BARRIER` records.
+                        let recs = unsafe {
+                            std::slice::from_raw_parts(g.records.cast::<TextureRecord>(), n)
+                        };
+                        for rec in recs {
+                            if rec.resource == 0 {
+                                continue;
+                            }
+                            let res = rec.resource as This;
+                            let is_undef = rec.layout[0] == LAYOUT_UNDEFINED;
+                            let made = crate::resource::made_copy(res);
+                            let is_whole = is_whole_subresource_range(rec.sub, made.as_deref());
+                            if pool_on && is_undef {
+                                if let Some(copy) = made.as_ref() {
+                                    if copy.pool_heap {
+                                        need_aliasing = true;
+                                        if rec.flags & FLAG_DISCARD != 0 && is_whole {
+                                            let writable = match rec.layout[1] {
+                                                2 => Some(0x4u32),
+                                                3 | 20 | 26 => Some(0x8u32),
+                                                4 => Some(0x10u32),
+                                                _ => None,
+                                            };
+                                            if let Some(state) = writable {
+                                                discard_targets.push((res, state));
+                                            }
+                                        }
+                                    }
+                                } else if crate::resource::resource_address(res)
+                                    .is_some_and(|a| crate::alias_pool::pool_range_of(a).is_some())
+                                {
+                                    need_aliasing = true;
+                                }
+                            }
+                            if tex_on && is_whole && rec.layout[0] != rec.layout[1] {
+                                const ACCESS_UAV: u32 = 0x10;
+                                let is_uav = |layout: u32, access: u32| {
+                                    matches!(layout, 3 | 20 | 26)
+                                        || (matches!(layout, 0 | 18 | 24)
+                                            && access != 0x8000_0000
+                                            && access & ACCESS_UAV != 0)
+                                };
+                                let into_uav = is_uav(rec.layout[1], rec.access[1]);
+                                let from_uav = is_uav(rec.layout[0], rec.access[0]);
+                                if crate::resource::twin(res).is_some() {
+                                    if into_uav {
+                                        twin_ops.push((res, true));
+                                        continue;
+                                    }
+                                    if from_uav {
+                                        twin_ops.push((res, false));
+                                    }
+                                }
+                                if let (Some(state), Some(copy)) =
+                                    (barrier_layout_state(rec.layout[1], rec.access[1]), made)
+                                {
+                                    let legal = crate::host::legal_state(&copy.texture, state);
+                                    if legal != 0 {
+                                        tex_moves.push((res, legal));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GROUP_BUFFER if pool_on => {
+                        // SAFETY: title passes `g.count` `D3D12_BUFFER_BARRIER` records.
+                        let recs = unsafe {
+                            std::slice::from_raw_parts(g.records.cast::<BufferRecord>(), n)
+                        };
+                        for rec in recs {
+                            if rec.resource != 0
+                                && crate::resource::buffer_bytes(rec.resource as This)
+                                    .is_some_and(|(p, _)| {
+                                        crate::alias_pool::pool_range_of(p as usize).is_some()
+                                    })
+                            {
+                                need_aliasing = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (res, colour) in twin_ops {
+            list.twin_use(res, colour, colour);
+        }
         // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        let uav = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        let mut host_barriers: Vec<D3D12_RESOURCE_BARRIER> =
+            Vec::with_capacity(2 + tex_moves.len() + discard_targets.len());
+        let mut keep_tex: Vec<ID3D12Resource> = Vec::with_capacity(tex_moves.len());
+        let mut seen_raw: Vec<usize> = Vec::with_capacity(tex_moves.len());
+        host_barriers.push(uav);
+        if need_aliasing {
+            crate::poolheap::note_aliasing_barrier();
+            host_barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        pResourceAfter: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            });
+        }
+        let mut push_tr = |texture: ID3D12Resource, before: u32, after: u32| {
+            let raw = texture.as_raw() as usize;
+            if seen_raw.contains(&raw) {
+                // SAFETY: open list and live retained resources in `keep_tex`.
+                unsafe { list.list.ResourceBarrier(&host_barriers) };
+                host_barriers.clear();
+                keep_tex.clear();
+                seen_raw.clear();
+            }
+            seen_raw.push(raw);
+            host_barriers.push(crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATES(before as i32),
+                D3D12_RESOURCE_STATES(after as i32),
+            ));
+            keep_tex.push(texture);
+        };
+        for (res, state) in tex_moves {
+            if let Some((texture, before)) = list.transition(res, state)
+                && before != state
+            {
+                push_tr(texture, before, state);
+            }
+        }
+        let mut ready_discards: Vec<std::sync::Arc<crate::resource::HostTexture>> = Vec::new();
+        for (res, state) in discard_targets {
+            if let Some(copy) = crate::resource::made_copy(res) {
+                let legal = crate::host::legal_state(&copy.texture, state);
+                if !matches!(legal, 0x4 | 0x8 | 0x10) {
+                    continue;
+                }
+                if let Some((texture, before)) = list.transition(res, legal)
+                    && before != legal
+                {
+                    push_tr(texture, before, legal);
+                }
+                ready_discards.push(copy);
+            }
+        }
+        if !host_barriers.is_empty() {
+            // SAFETY: open list; live textures retained by `keep_tex` and `ready_discards`.
+            unsafe { list.list.ResourceBarrier(&host_barriers) };
+        }
+        drop(keep_tex);
+        for copy in ready_discards {
+            // SAFETY: open list outside render pass; texture is in writable state.
+            unsafe { list.list.DiscardResource(&copy.texture, None) };
+            copy.needs_init
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         with_state(this, |_, s| s.synced());
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -3812,5 +4272,27 @@ mod tests {
             drop(host_for_recording());
         }
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn barrier_layout_state_maps_known_layouts_and_preserves_ulc_common() {
+        assert_eq!(barrier_layout_state(0, 0), None);
+        assert_eq!(barrier_layout_state(18, 0), None);
+        assert_eq!(barrier_layout_state(24, 0x8000_0000), None);
+        assert_eq!(barrier_layout_state(18, 0x80), Some(0xC0));
+        assert_eq!(barrier_layout_state(0, 0x10), Some(0x8));
+        assert_eq!(barrier_layout_state(u32::MAX, 0), None);
+        assert_eq!(barrier_layout_state(31, 0), None);
+        assert_eq!(barrier_layout_state(2, 0), Some(0x4));
+        assert_eq!(barrier_layout_state(3, 0), Some(0x8));
+        assert_eq!(barrier_layout_state(20, 0), Some(0x8));
+        assert_eq!(barrier_layout_state(26, 0), Some(0x8));
+        assert_eq!(barrier_layout_state(6, 0x80), Some(0xC0));
+        assert_eq!(barrier_layout_state(19, 0x40 | 0x80), Some(0xE0));
+        assert_eq!(barrier_layout_state(5, 0x80), Some(0xE0));
+        assert_eq!(barrier_layout_state(5, 0x40), Some(0x20));
+        assert!(is_whole_subresource_range([u32::MAX, 0, 0, 0, 0, 0], None));
+        assert!(!is_whole_subresource_range([0, 0, 0, 0, 0, 0], None));
     }
 }

@@ -666,7 +666,7 @@ fn does_of(
                     to: at.saturating_add(*len),
                 },
                 Step::Run(_) => Does::Run,
-                Step::GpuWrite(..) | Step::CardOwns(..) | Step::Host(_) => continue,
+                Step::GpuWrite(..) | Step::CardOwns(..) | Step::Host(_) | Step::Budget(_) => continue,
             });
             steps.push((list_id, i));
             fill_targets.push(target);
@@ -1105,7 +1105,7 @@ impl Taken {
             own.between = None;
         }
         if own.needs_reset {
-            own.list.reset();
+            own.list.reset_for_idle();
             own.needs_reset = false;
         }
         let overflow = {
@@ -1409,6 +1409,8 @@ impl Host {
             if own.needs_reset {
                 own.list.reset();
                 own.needs_reset = false;
+            } else {
+                own.list.reopen_if_needed();
             }
             if need_between && own.between.is_none() {
                 let between = self.uav_buffer(BETWEEN)?;

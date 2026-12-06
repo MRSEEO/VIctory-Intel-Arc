@@ -143,6 +143,32 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+fn shader_key_for(
+    base: [u8; 32],
+    container: &[u8],
+    wave_wide: bool,
+    water_licm: bool,
+) -> [u8; 32] {
+    let water_licm = water_licm && victory_shader::emit::is_water_licm_target(container);
+    let p4b = victory_shader::emit::phase4b_container_bits(container);
+    if !wave_wide && !water_licm && p4b == 0 {
+        return base;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&base);
+    if wave_wide {
+        h.update(b"VICTORY_WAVE_WIDE=targeted");
+    }
+    if water_licm {
+        h.update(b"VICTORY_WATER_LICM=targeted");
+    }
+    if p4b != 0 {
+        h.update(b"VICTORY_P4B=");
+        h.update(&p4b.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -151,13 +177,12 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         victory_shader::emit::with_wave_wide(targeted, || victory_shader::emit::translate(c))
             .map_err(|e| e.to_string())
     };
-    let mut key = build();
-    if targeted {
-        let mut h = blake3::Hasher::new();
-        h.update(&key);
-        h.update(b"VICTORY_WAVE_WIDE=targeted");
-        key = *h.finalize().as_bytes();
-    }
+    let key = shader_key_for(
+        build(),
+        container,
+        targeted,
+        victory_shader::emit::water_licm(),
+    );
     match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
@@ -563,6 +588,40 @@ mod tests {
         assert_eq!(
             parse_wave_wide_hashes(Some("D3E5B737EA7CC150, 71883e40620a567a, bad")),
             vec!["d3e5b737ea7cc150".to_owned(), "71883e40620a567a".to_owned()]
+        );
+    }
+
+    #[test]
+    fn water_licm_targets_only_two_digests_without_invalidating_normal_shaders() {
+        let fake_dxbc = |digest: [u8; 16]| {
+            let mut out = vec![0u8; 32];
+            out[0..4].copy_from_slice(b"DXBC");
+            out[4..20].copy_from_slice(&digest);
+            out[24..28].copy_from_slice(&32u32.to_le_bytes());
+            out
+        };
+        let base = [0x42u8; 32];
+        let normal = fake_dxbc([0x11; 16]);
+        let tiled = fake_dxbc([
+            0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90,
+        ]);
+        let local = fake_dxbc([
+            0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6,
+        ]);
+        assert_eq!(
+            shader_key_for(base, &normal, false, false),
+            shader_key_for(base, &normal, false, true),
+            "normal shader key must not change between VICTORY_WATER_LICM=0 and 1"
+        );
+        assert_ne!(
+            shader_key_for(base, &tiled, false, false),
+            shader_key_for(base, &tiled, false, true),
+            "TILED water shader must keep separate cache keys for LICM=0 and 1"
+        );
+        assert_ne!(
+            shader_key_for(base, &local, false, false),
+            shader_key_for(base, &local, false, true),
+            "LOCAL_LIGHTS water shader must keep separate cache keys for LICM=0 and 1"
         );
     }
 }
