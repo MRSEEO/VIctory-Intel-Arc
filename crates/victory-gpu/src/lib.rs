@@ -42,6 +42,8 @@ pub(crate) mod igdext;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+mod mesh_rest;
+#[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod kept;

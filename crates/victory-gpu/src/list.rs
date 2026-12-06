@@ -174,7 +174,19 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU.
 #[cfg(windows)]
 fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+    if let Some(list) = host_list_keeping_mesh(this) {
+        list.leave_mesh();
+    }
+    with_state_keeping_mesh(this, f);
+}
+
+/// As [`with_state`], for a call that records no work of its own past a
+/// bound mesh pipeline (state kept in the draw state, state set straight
+/// onto the list, a mesh dispatch): a bound mesh pipeline stays bound
+/// (`crate::mesh_rest`).
+#[cfg(windows)]
+fn with_state_keeping_mesh(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let Some(list) = host_list_keeping_mesh(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -206,12 +218,24 @@ pub(crate) fn tables_done(lists: &[This]) {
 /// binds the title's again.
 #[cfg(windows)]
 pub(crate) fn forget_host_bindings(this: This) {
-    with_state(this, |_, state| state.forget_host());
+    with_state_keeping_mesh(this, |_, state| state.forget_host());
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU, for a call
+/// that records into it: a bound mesh pipeline is unbound first
+/// (`crate::mesh_rest`).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list_keeping_mesh(this);
+    if let Some(list) = list {
+        list.leave_mesh();
+    }
+    list
+}
+
+/// [`host_list`], leaving a bound mesh pipeline bound.
+#[cfg(windows)]
+pub(crate) fn host_list_keeping_mesh<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -1232,7 +1256,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         if barrier_needs_sync(host_empty, barriers) {
             let (tex, buf, static_tex) = barrier_sync_kinds(host_empty, barriers);
-            with_state(this, |_, s| s.synced_kind(tex, buf, static_tex));
+            with_state_keeping_mesh(this, |_, s| s.synced_kind(tex, buf, static_tex));
         }
     }
     0
@@ -1282,7 +1306,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if !list.place_copy(to as usize, from as usize, len) {
         list.defer_copy(to, from, len);
     }
-    with_state(this, |_, s| s.copied());
+    with_state_keeping_mesh(this, |_, s| s.copied());
 }
 
 /// Buffer to buffer: on the card at its place in the list, or at submission.
@@ -1518,7 +1542,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live compatible textures.
             unsafe { list.list.CopyResource(&to, &from) };
-            with_state(this, |_, s| s.copied_texture());
+            with_state_keeping_mesh(this, |_, s| s.copied_texture());
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1587,7 +1611,7 @@ extern "system" fn copy_texture_region(
             let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let made = read_back(list, dst, x, y, z, src, source_box);
             if made.is_ok() {
-                with_state(this, |_, s| {
+                with_state_keeping_mesh(this, |_, s| {
                     s.copied();
                     s.copied_texture();
                 });
@@ -1967,7 +1991,7 @@ extern "system" fn copy_texture_region(
                         .ResourceBarrier(&[crate::host::transition(&buf, copy_src, common)]);
                 }
                 list.keep(&buf);
-                with_state(this, |_, s| s.copied_texture());
+                with_state_keeping_mesh(this, |_, s| s.copied_texture());
                 return;
             }
             // Same-family copy: verify coordinates fit inside host destination mip.
@@ -2154,7 +2178,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
-        with_state(this, |_, s| s.copied_texture());
+        with_state_keeping_mesh(this, |_, s| s.copied_texture());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -2346,7 +2370,7 @@ extern "system" fn resolve(
                 );
             }
         }
-        with_state(this, |_, s| s.copied_texture());
+        with_state_keeping_mesh(this, |_, s| s.copied_texture());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -2418,7 +2442,7 @@ extern "system" fn clear_rtv(
             }
         }
         list.record_op(crate::host::ListOp::ClearRtv { rects: count });
-        with_state(this, |_, s| s.copied_texture());
+        with_state_keeping_mesh(this, |_, s| s.copied_texture());
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -2502,7 +2526,7 @@ extern "system" fn clear_dsv(
             flags: clear_flags,
             rects: count,
         });
-        with_state(this, |_, s| s.copied_texture());
+        with_state_keeping_mesh(this, |_, s| s.copied_texture());
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -2527,7 +2551,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
                 }
             });
         }
-        with_state(this, |_, s| s.copied());
+        with_state_keeping_mesh(this, |_, s| s.copied());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
@@ -2612,7 +2636,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state_keeping_mesh(this, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -2623,7 +2647,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// to do.
 extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
     #[cfg(windows)]
-    with_state(this, |_, s| s.synced());
+    with_state_keeping_mesh(this, |_, s| s.synced());
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -2674,7 +2698,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_state, with_state_keeping_mesh};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2689,7 +2713,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state_keeping_mesh(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2698,34 +2722,34 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state_keeping_mesh(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state_keeping_mesh(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
+        with_state_keeping_mesh(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state_keeping_mesh(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state_keeping_mesh(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state_keeping_mesh(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        with_state_keeping_mesh(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        with_state_keeping_mesh(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_state_keeping_mesh(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2733,7 +2757,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_state_keeping_mesh(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2742,7 +2766,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        with_state_keeping_mesh(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -2753,20 +2777,20 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        with_state_keeping_mesh(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(true, slot, address));
+        with_state_keeping_mesh(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+        with_state_keeping_mesh(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_state_keeping_mesh(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2774,7 +2798,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_state(this, |_, s| {
+        with_state_keeping_mesh(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -2800,7 +2824,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state_keeping_mesh(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2826,7 +2850,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_keeping_mesh(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2844,7 +2868,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_keeping_mesh(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -3189,7 +3213,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
-        with_state(this, |_, s| s.synced());
+        with_state_keeping_mesh(this, |_, s| s.synced());
     }
     #[cfg(not(windows))]
     let _ = (this, count);
@@ -3283,7 +3307,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
         list.defer_write(address as *mut u8, what, bytes);
-        with_state(this, |_, s| s.copied());
+        with_state_keeping_mesh(this, |_, s| s.copied());
         return;
     }
     let _ = this;
