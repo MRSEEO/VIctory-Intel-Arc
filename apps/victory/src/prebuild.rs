@@ -112,23 +112,54 @@ pub fn run(
     // Every container by the hash instructions its native program starts
     // with, which the pack's programs start with too.
     let sources: Vec<Vec<Source>> = files.iter().map(|(_, d)| sources(d)).collect();
+    let collect_catalog = shard.is_none_or(|(i, _)| i == 0);
     let programs: Mutex<HashMap<[u8; 24], Found>> = Mutex::new(HashMap::new());
+    let catalog: Mutex<Vec<(&'static str, [u8; 32], Vec<u8>)>> = Mutex::new(Vec::new());
     for (f, list) in sources.iter().enumerate() {
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads.min(list.len()) {
                 s.spawn(|| {
+                    let mut local_cat = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(source) = list.get(i) else { break };
                         let Some(bytes) = source.bytes() else { continue };
-                        for (id, stage) in program_ids(&bytes) {
+                        let pids = program_ids(&bytes);
+                        if collect_catalog
+                            && let Some(trimmed) = trimmed_container_bytes(&bytes)
+                            && let Some(stage_name) = container_stage_name(trimmed, &pids)
+                        {
+                            let hash = *blake3::hash(trimmed).as_bytes();
+                            local_cat.push((stage_name, hash, trimmed.to_vec()));
+                        }
+                        for (id, stage) in pids {
                             lock(&programs).entry(id).or_insert((f, i, stage));
                         }
+                    }
+                    if !local_cat.is_empty() {
+                        lock(&catalog).extend(local_cat);
                     }
                 });
             }
         });
+    }
+    if collect_catalog {
+        let catalog = catalog.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !catalog.is_empty() {
+            match pipeline::sync_known_shaders(&dir, &catalog) {
+                Ok(added) if added > 0 => {
+                    println!(
+                        "{shard_label}known-shaders +{added} containers indexed ({} scanned)",
+                        catalog.len()
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("{shard_label}warning: failed to update known-shaders.bin: {e}");
+                }
+            }
+        }
     }
     let programs = programs.into_inner().unwrap_or_else(|e| e.into_inner());
     let databases: Vec<sgd5::Database> = files.iter().flat_map(|(_, d)| sgd5::databases(d)).collect();
@@ -565,6 +596,53 @@ fn each(jobs: &[Job], threads: usize, f: impl Fn(Job) + Sync) {
             });
         }
     });
+}
+
+/// Exact container slice declared by its DXBC header (`0x18..0x1c`), matching runtime `Shader`.
+fn trimmed_container_bytes(bytes: &[u8]) -> Option<&[u8]> {
+    let size = u32::from_le_bytes(bytes.get(0x18..0x1c)?.try_into().ok()?) as usize;
+    (size >= 0x20).then(|| bytes.get(..size))?
+}
+
+/// Resolves a container's canonical stage name (`"vertex"`, `"pixel"`, `"compute"`, `"mesh"`, ...)
+/// from its DXIL program header, falling back to its native GFX10 program stage.
+fn container_stage_name(bytes: &[u8], pids: &[([u8; 24], HwStage)]) -> Option<&'static str> {
+    if let Ok(c) = Container::parse(bytes)
+        && let Some(part) = c.part(FourCC::DXIL)
+        && let Some(ver) = part.data.get(..4)
+    {
+        let kind = u32::from_le_bytes([ver[0], ver[1], ver[2], ver[3]]) >> 16;
+        let from_dxil = match kind {
+            0 => Some("pixel"),
+            1 => Some("vertex"),
+            2 => Some("geometry"),
+            3 => Some("hull"),
+            4 => Some("domain"),
+            5 => Some("compute"),
+            13 => Some("mesh"),
+            14 => Some("amplification"),
+            _ => None,
+        };
+        if from_dxil.is_some() {
+            return from_dxil;
+        }
+    }
+    for &(_, st) in pids {
+        let name = match st {
+            HwStage::Vs => Some("vertex"),
+            HwStage::Ps => Some("pixel"),
+            HwStage::Cs => Some("compute"),
+            HwStage::Ms => Some("mesh"),
+            HwStage::Gs => Some("geometry"),
+            HwStage::Hs => Some("hull"),
+            HwStage::Es => Some("domain"),
+            HwStage::Ls => None,
+        };
+        if name.is_some() {
+            return name;
+        }
+    }
+    None
 }
 
 /// The hash instructions each native program of a container starts with.

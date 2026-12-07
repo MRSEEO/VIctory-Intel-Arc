@@ -19,8 +19,8 @@
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -733,6 +733,123 @@ fn catalog() -> &'static Mutex<ProgramCatalog> {
         let path = super::library::folder().map(|dir| dir.join(KNOWN_SHADERS_FILE));
         Mutex::new(ProgramCatalog::new(path))
     })
+}
+
+fn stage_index(stage: &str) -> Option<u8> {
+    STAGES.iter().position(|&s| s == stage).map(|i| i as u8)
+}
+
+/// Scans an existing `known-shaders.bin` buffer, returning `(valid_prefix_len, seen_hashes)`.
+fn scan_known_shaders_prefix(bytes: &[u8]) -> (usize, HashSet<[u8; 32]>) {
+    let mut seen = HashSet::new();
+    let mut at = 0usize;
+    while let Some(head) = bytes.get(at..at + 37) {
+        let stage_idx = usize::from(head[0]);
+        let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]) as usize;
+        let next = at.saturating_add(37).saturating_add(size);
+        if stage_idx >= STAGES.len()
+            || size == 0
+            || size as u64 > MAX_CONTAINER_BYTES
+            || next > bytes.len()
+        {
+            break;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&head[1..33]);
+        seen.insert(hash);
+        at = next;
+    }
+    (at, seen)
+}
+
+/// Atomically creates or merges `(stage, blake3_hash, container_bytes)` records into
+/// `<dir>/known-shaders.bin` so `0x1c8`/`0x218` precompiled PSO creation resolves
+/// native GFX10 `program_id`s on clean caches and across title updates.
+///
+/// Returns the number of newly appended shader containers (`0` when already complete).
+pub(crate) fn sync_known_shaders_in<B: AsRef<[u8]>>(
+    dir: &Path,
+    entries: &[(&str, [u8; 32], B)],
+) -> std::io::Result<usize> {
+    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let target = dir.join(KNOWN_SHADERS_FILE);
+    let existing = std::fs::read(&target).unwrap_or_default();
+    let (valid_len, mut seen) = scan_known_shaders_prefix(&existing);
+
+    let mut pending: Vec<(u8, [u8; 32], &[u8])> = Vec::new();
+    for (stage, hash, raw) in entries {
+        let bytes = raw.as_ref();
+        let Some(stage_idx) = stage_index(stage) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() as u64 > MAX_CONTAINER_BYTES {
+            continue;
+        }
+        if seen.insert(*hash) {
+            pending.push((stage_idx, *hash, bytes));
+        }
+    }
+
+    if pending.is_empty() && valid_len == existing.len() {
+        return Ok(0);
+    }
+
+    std::fs::create_dir_all(dir)?;
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("known-shaders.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut out = BufWriter::with_capacity(256 * 1024, File::create(&tmp)?);
+        if valid_len > 0 {
+            out.write_all(&existing[..valid_len])?;
+        }
+        for &(stage_idx, ref hash, bytes) in &pending {
+            out.write_all(&[stage_idx])?;
+            out.write_all(hash)?;
+            out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            out.write_all(bytes)?;
+        }
+        out.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(pending.len())
+}
+
+/// Persists any runtime-discovered DXBC containers from [`super::SHADERS`] into
+/// `<cache>/pipelines/known-shaders.bin` on shutdown so subsequent launches resolve
+/// `0x1c8`/`0x218` pipelines even when `--prebuild` was not run beforehand.
+pub(crate) fn save_live_known_shaders() {
+    let Some(dir) = super::library::folder() else {
+        return;
+    };
+    let live = super::all_shaders();
+    if live.is_empty() {
+        return;
+    }
+    let refs: Vec<(&str, [u8; 32], &[u8])> = live
+        .iter()
+        .map(|(h, s)| (s.stage, *h, s.container.as_slice()))
+        .collect();
+    match sync_known_shaders_in(dir, &refs) {
+        Ok(added) if added > 0 => {
+            tracing::info!(
+                added,
+                live = refs.len(),
+                "persisted runtime shader containers to known-shaders.bin"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "could not update known-shaders.bin");
+        }
+    }
 }
 
 fn read_arr<const N: usize>(addr: u64) -> Option<[u8; N]> {
@@ -1846,5 +1963,64 @@ mod tests {
             E_NOTIMPL
         );
         assert!(out_bad2.is_null());
+    }
+
+    #[test]
+    fn sync_known_shaders_creates_merges_and_skips_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_a = [
+            0x00, 0x00, 0x80, 0xD5, 0xAA, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x00,
+            0x80, 0xD5, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+        ];
+        let pid_b = [
+            0x00, 0x00, 0x80, 0xD5, 0xBB, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x00,
+            0x80, 0xD5, 0x11, 0x21, 0x31, 0x41, 0x51, 0x61, 0x71, 0x81,
+        ];
+        let mut code_a = vec![0u8; 64];
+        code_a[..24].copy_from_slice(&pid_a);
+        let mut code_b = vec![0u8; 64];
+        code_b[..24].copy_from_slice(&pid_b);
+
+        let cs_container = test_dxbc_with_native_id(victory_shader::HwStage::Cs, &code_a);
+        let ms_container = test_dxbc_with_native_id(victory_shader::HwStage::Ms, &code_b);
+        let cs_hash = *blake3::hash(&cs_container).as_bytes();
+        let ms_hash = *blake3::hash(&ms_container).as_bytes();
+
+        // 1. Fresh creation with one shader.
+        let added1 =
+            sync_known_shaders_in(dir.path(), &[("compute", cs_hash, cs_container.as_slice())])
+                .unwrap();
+        assert_eq!(added1, 1);
+
+        // 2. Re-running with the same shader is a zero-write no-op.
+        let added_dup =
+            sync_known_shaders_in(dir.path(), &[("compute", cs_hash, cs_container.as_slice())])
+                .unwrap();
+        assert_eq!(added_dup, 0);
+
+        // 3. Merging an incomplete catalog appends only the missing shader and strips any trailing garbage.
+        let ks_path = dir.path().join(KNOWN_SHADERS_FILE);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&ks_path)
+                .unwrap();
+            f.write_all(&[0xFF, 0xAA, 0xBB]).unwrap();
+        }
+        let added2 = sync_known_shaders_in(
+            dir.path(),
+            &[
+                ("compute", cs_hash, cs_container.as_slice()),
+                ("mesh", ms_hash, ms_container.as_slice()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(added2, 1);
+
+        // 4. Both program_ids resolve cleanly with their expected stages.
+        let mut cat = ProgramCatalog::new(Some(ks_path));
+        assert!(cat.resolve(&pid_a, "compute").is_some());
+        assert!(cat.resolve(&pid_b, "mesh").is_some());
+        assert!(cat.resolve(&pid_b, "vertex").is_none());
     }
 }
