@@ -353,14 +353,27 @@ pub(crate) struct State {
     last_bind_failure: Option<DropReason>,
 }
 
+/// Dependency channel bits for [`ReadyStamp`] on cached [`FreshTable`] readers.
+const DEP_STATIC_TEX: u8 = 1 << 0;
+const DEP_WRITABLE_TEX: u8 = 1 << 1;
+const DEP_BUF: u8 = 1 << 2;
+
+/// Scoped epoch snapshot proving a [`FreshTable`] reader's non-CBV entries
+/// remain up to date without invalidating on unrelated write channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadyStamp {
+    base: u64,
+    deps: u8,
+    static_tex: u64,
+    tex: u64,
+    buf: u64,
+}
+
 /// A fresh dynamic descriptor table cached in [`State::fresh_tables`].
 struct FreshTable {
     first: u32,
-    /// `State::current_epoch()` at which all entries read by `ready` readers
-    /// were brought up to date, and whether each reader read the tested depth target.
-    epoch: u64,
-    /// `(used_ptr, used_len, table_slot, stores, tested_depth) -> read_tested_depth`.
-    ready: Vec<((usize, usize, u8, bool, usize), bool)>,
+    /// `(used_ptr, used_len, table_slot, stores, tested_depth) -> (read_tested_depth, stamp)`.
+    ready: Vec<((usize, usize, u8, bool, usize), bool, ReadyStamp)>,
 }
 
 /// Whether repeated draws binding the same unchanged fresh descriptor table in
@@ -468,15 +481,17 @@ fn flush_thread_batch_if_other(recording: u64) {
 }
 
 /// (`VICTORY_TABLE_MEMO`) A table entry key bound strictly to heap identity,
-/// descriptor slot address, its 12-byte `[tag, index, generation]` record,
-/// access kind, shader store flag, and tested depth target.
-type EntryKey = (u64, u64, [u32; 3], ResourceType, bool, usize);
+/// the descriptor's 12-byte `[tag, index, generation]` record, access kind,
+/// shader store flag, and tested depth target. Omitting the slot `handle`
+/// lets copied descriptors across per-draw tables share memoized `readable_in`
+/// work within the same recording while callers still stamp per-slot flags.
+type EntryKey = (u64, [u32; 3], ResourceType, bool, usize);
 
-/// What [`State::entry_begin`] returns: skip the entry, or run it and report
-/// back to [`State::entry_end`].
+/// What [`State::entry_begin`] returns: skip the entry (carrying its cached
+/// [`Seen`] dependency), or run it and report back to [`State::entry_end`].
 enum EntryMemo {
     Off,
-    Skip,
+    Skip(Seen),
     Do {
         key: EntryKey,
         hit: bool,
@@ -504,6 +519,29 @@ enum Seen {
     PlacedStatic(usize, usize, u64),
     PlacedWritable(usize, usize, u64),
     Buffer(usize, u64),
+}
+
+impl Seen {
+    #[inline]
+    fn is_texture(self) -> bool {
+        matches!(
+            self,
+            Self::StaticTexture(..)
+                | Self::WritableTexture(..)
+                | Self::PlacedStatic(..)
+                | Self::PlacedWritable(..)
+        )
+    }
+
+    #[inline]
+    fn dep_bit(self) -> u8 {
+        match self {
+            Self::Nothing => 0,
+            Self::StaticTexture(..) | Self::PlacedStatic(..) => DEP_STATIC_TEX,
+            Self::WritableTexture(..) | Self::PlacedWritable(..) => DEP_WRITABLE_TEX,
+            Self::Buffer(..) => DEP_BUF,
+        }
+    }
 }
 
 fn copy_of(r: usize) -> usize {
@@ -630,10 +668,51 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn current_epoch(&mut self) -> u64 {
         self.ensure_epochs();
         self.any_epoch
+    }
+
+    #[inline]
+    fn ready_stamp(&mut self, deps: u8) -> ReadyStamp {
+        self.ensure_epochs();
+        ReadyStamp {
+            base: self.base_epoch,
+            deps,
+            static_tex: self.static_tex_epoch,
+            tex: self.tex_epoch,
+            buf: self.any_buf_write_epoch,
+        }
+    }
+
+    #[inline]
+    fn ready_stamp_valid(&mut self, stamp: ReadyStamp) -> bool {
+        self.ensure_epochs();
+        if stamp.base != self.base_epoch {
+            return false;
+        }
+        if stamp.deps & DEP_STATIC_TEX != 0 && stamp.static_tex != self.static_tex_epoch {
+            return false;
+        }
+        if stamp.deps & DEP_WRITABLE_TEX != 0 && stamp.tex != self.tex_epoch {
+            return false;
+        }
+        if stamp.deps & DEP_BUF != 0 && stamp.buf != self.any_buf_write_epoch {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn listed_ready_epoch(&mut self, is_texture: bool) -> u64 {
+        self.ensure_epochs();
+        if is_texture {
+            (self.tex_epoch << 32) | (self.static_tex_epoch & 0xFFFF_FFFF)
+        } else {
+            self.any_buf_write_epoch
+        }
     }
 
     #[inline]
@@ -1809,9 +1888,12 @@ impl State {
             return None;
         }
         let l = &list.list;
-        let epoch = self.current_epoch();
+        self.ensure_epochs();
+        let buf_epoch = self.any_buf_write_epoch;
         // Vertex buffers the input layout reads.
-        if p.slots != 0 && (self.vb_ready_epoch != epoch || (p.slots & !self.vb_ready_mask) != 0) {
+        if p.slots != 0
+            && (self.vb_ready_epoch != buf_epoch || (p.slots & !self.vb_ready_mask) != 0)
+        {
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let mut count = 0;
             for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
@@ -1840,10 +1922,10 @@ impl State {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
             }
-            self.vb_ready_epoch = epoch;
+            self.vb_ready_epoch = buf_epoch;
             self.vb_ready_mask = p.slots;
         }
-        if indexed && self.ib_ready_epoch != epoch {
+        if indexed && self.ib_ready_epoch != buf_epoch {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 self.last_bind_failure = Some(DropReason::OtherBind);
@@ -1858,14 +1940,15 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.ib_ready_epoch = epoch;
+            self.ib_ready_epoch = buf_epoch;
         }
         const RENDER_TARGET: u32 = 0x4;
         let depth_read = self.depth != 0 && self.depth_state == DEPTH_READ && {
             let (tested, read) = TESTED_DEPTH.get();
             read && tested == self.depth
         };
-        if self.targets_ready != (epoch, list.texture_state_epoch(), depth_read) {
+        let tex_epoch = self.tex_epoch;
+        if self.targets_ready != (tex_epoch, list.texture_state_epoch(), depth_read) {
             // Batch all render-target and depth-stencil transitions at the
             // render pass edge into a single `ResourceBarrier` call (ULC).
             let transitioned = if self.targets.len() <= 8 {
@@ -1910,13 +1993,6 @@ impl State {
             };
             if transitioned {
                 self.bump_tex();
-                let new_epoch = self.current_epoch();
-                if self.vb_ready_epoch == epoch {
-                    self.vb_ready_epoch = new_epoch;
-                }
-                if self.ib_ready_epoch == epoch {
-                    self.ib_ready_epoch = new_epoch;
-                }
             }
             if !list.uses_render_pass_for_views(&self.bound_rtvs, self.bound_dsv.is_some()) {
                 for &t in &self.targets {
@@ -1926,7 +2002,7 @@ impl State {
                     list.init_if_needed(self.depth as This);
                 }
             }
-            self.targets_ready = (self.current_epoch(), list.texture_state_epoch(), depth_read);
+            self.targets_ready = (self.tex_epoch, list.texture_state_epoch(), depth_read);
         }
         list.flush_buffer_barriers();
         Some(p)
@@ -3848,7 +3924,7 @@ impl State {
     fn entry_begin_words(
         &mut self,
         host_id: u64,
-        handle: u64,
+        _handle: u64,
         words: [u32; 3],
         kind: ResourceType,
         can_skip: bool,
@@ -3859,23 +3935,26 @@ impl State {
         }
         self.ensure_epochs();
         let tested = TESTED_DEPTH.get();
-        let key: EntryKey = (host_id, handle, words, kind, STORES.get(), tested.0);
+        let key: EntryKey = (host_id, words, kind, STORES.get(), tested.0);
         TABLE_MEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
-        let (hit, hit_epoch, depth_hit) = match self.entry_memo.get(&key).copied() {
+        let (hit, hit_epoch, depth_hit, hit_seen) = match self.entry_memo.get(&key).copied() {
             Some((e, depth, seen))
                 if e == self.seen_epoch(seen) && self.copy_stands(seen) =>
             {
-                (true, e, depth)
+                (true, e, depth, Some(seen))
             }
-            _ => (false, 0, false),
+            _ => (false, 0, false, None),
         };
         if hit {
             TABLE_MEMO_STATS[1].fetch_add(1, Ordering::Relaxed);
-            if mode == 1 && can_skip {
+            if mode == 1
+                && can_skip
+                && let Some(seen) = hit_seen
+            {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
                 }
-                return EntryMemo::Skip;
+                return EntryMemo::Skip(seen);
             }
         }
         TESTED_DEPTH.set((tested.0, false));
@@ -3888,7 +3967,7 @@ impl State {
         }
     }
 
-    fn entry_end(&mut self, memo: EntryMemo, view: Option<&View>) {
+    fn entry_end(&mut self, memo: EntryMemo, view: Option<&View>) -> Option<Seen> {
         let EntryMemo::Do {
             key,
             hit,
@@ -3897,7 +3976,7 @@ impl State {
             depth_hit,
         } = memo
         else {
-            return;
+            return view.and_then(|v| self.memo_copy(v));
         };
         let depth = TESTED_DEPTH.get().1;
         TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
@@ -3924,6 +4003,7 @@ impl State {
                 self.entry_memo.remove(&key);
             }
         }
+        now_seen
     }
 
     fn root_view_memo(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
@@ -4016,7 +4096,13 @@ impl State {
             ),
             None => EntryMemo::Off,
         };
-        if matches!(memo, EntryMemo::Skip) {
+        if let EntryMemo::Skip(seen) = memo {
+            // Even when `readable_in` hit cross-slot memo, stamp this title slot tabled.
+            if seen.is_texture() {
+                host.texture_slot_tabled(index, true);
+            } else {
+                host.slot_tabled(index);
+            }
             return;
         }
         let raw = crate::descriptor::view(handle);
@@ -4233,13 +4319,22 @@ impl State {
             );
             if let Some(known) = self.fresh_tables.get(&key) {
                 let first = known.first;
-                let known_epoch = known.epoch;
-                let ready_depth = once
-                    .then(|| known.ready.iter().find(|(r, _)| *r == reader).map(|&(_, d)| d))
+                if non_cbv_count == 0 && selected.is_empty() {
+                    made.push((slot, first * 32));
+                    continue;
+                }
+                let ready_entry = once
+                    .then(|| {
+                        known
+                            .ready
+                            .iter()
+                            .find(|(r, _, _)| *r == reader)
+                            .map(|&(_, d, s)| (d, s))
+                    })
                     .flatten();
                 let title_first = heap.index(table).filter(|first| first + n <= host.count());
-                if let Some(depth) = ready_depth
-                    && known_epoch == self.current_epoch()
+                if let Some((depth, stamp)) = ready_entry
+                    && self.ready_stamp_valid(stamp)
                 {
                     if depth {
                         TESTED_DEPTH.set((reader.4, true));
@@ -4267,15 +4362,21 @@ impl State {
                     TESTED_DEPTH.set((depth_before.0, false));
                 }
                 let mut can_cache_ready = once;
+                let mut ready_deps = 0u8;
                 for u in used.iter().filter(|u| {
                     u.root == RootType::Table && u.slot == slot && u.kind != ResourceType::Cbv
                 }) {
                     let k = u.table_offset_dwords / 8;
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     let memo = self.entry_begin(host_id, handle, u.kind);
-                    if matches!(memo, EntryMemo::Skip) {
+                    if let EntryMemo::Skip(seen) = memo {
+                        ready_deps |= seen.dep_bit();
                         if let Some(title) = title_first {
-                            host.texture_slot_tabled(title + k, true);
+                            if seen.is_texture() {
+                                host.texture_slot_tabled(title + k, true);
+                            } else {
+                                host.slot_tabled(title + k);
+                            }
                         }
                         continue;
                     }
@@ -4298,7 +4399,10 @@ impl State {
                     } else {
                         can_cache_ready = false;
                     }
-                    self.entry_end(memo, view.as_ref());
+                    match self.entry_end(memo, view.as_ref()) {
+                        Some(seen) => ready_deps |= seen.dep_bit(),
+                        None => can_cache_ready = false,
+                    }
                 }
                 for k in selected {
                     if used.iter().any(|u| {
@@ -4313,12 +4417,12 @@ impl State {
                         && let Some(kind) = view_kind(&view)
                     {
                         let memo = self.entry_begin(host_id, handle, kind);
-                        if !matches!(memo, EntryMemo::Skip) {
+                        if !matches!(memo, EntryMemo::Skip(_)) {
                             readable_in(list, kind, &view, Some(&mut barriers));
                             if kind == ResourceType::Uav {
                                 self.note_uav_write(&view, saw_tex_write);
                             }
-                            self.entry_end(memo, Some(&view));
+                            let _ = self.entry_end(memo, Some(&view));
                         }
                         if let Some(title) = title_first {
                             if crate::descriptor::host::is_texture_view(&view) {
@@ -4333,16 +4437,18 @@ impl State {
                     let depth = TESTED_DEPTH.get().1;
                     TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                     if can_cache_ready {
-                        let epoch = self.current_epoch();
+                        let stamp = self.ready_stamp(ready_deps);
                         if let Some(known) = self.fresh_tables.get_mut(&key) {
-                            if known.epoch != epoch {
-                                known.epoch = epoch;
-                                known.ready.clear();
-                            }
-                            if known.ready.len() < 16
-                                && !known.ready.iter().any(|(r, _)| *r == reader)
+                            if let Some((_, d, s)) =
+                                known.ready.iter_mut().find(|(r, _, _)| *r == reader)
                             {
-                                known.ready.push((reader, depth));
+                                *d = depth;
+                                *s = stamp;
+                            } else {
+                                if known.ready.len() >= 16 {
+                                    known.ready.clear();
+                                }
+                                known.ready.push((reader, depth, stamp));
                             }
                         }
                     }
@@ -4360,7 +4466,6 @@ impl State {
                 key,
                 FreshTable {
                     first,
-                    epoch: 0,
                     ready: Vec::new(),
                 },
             );
@@ -4407,6 +4512,7 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
             }
             let mut can_cache_ready = once;
+            let mut ready_deps = 0u8;
             let mut used_by_k: [Option<&UsedResource>; 256] = [None; 256];
             for u in used.iter() {
                 if u.root == RootType::Table && u.slot == slot {
@@ -4473,9 +4579,9 @@ impl State {
                     let mut cached_view: Option<Option<View>> = None;
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        let epoch = self.current_epoch();
+                        let listed_epoch = self.listed_ready_epoch(listed.texture);
                         let fast_ready = kind == ResourceType::Srv
-                            && listed.ready.0 == epoch
+                            && listed.ready.0 == listed_epoch
                             && listed.ready.1 == tested.0
                             && (!listed.texture
                                 || crate::descriptor::host::with_listed_view(
@@ -4487,9 +4593,16 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
+                            ready_deps |= if listed.texture {
+                                DEP_STATIC_TEX | DEP_WRITABLE_TEX
+                            } else {
+                                DEP_BUF
+                            };
                         } else {
                             let memo = self.entry_begin_words(host_id, handle, words, kind, true);
-                            if !matches!(memo, EntryMemo::Skip) {
+                            if let EntryMemo::Skip(seen) = memo {
+                                ready_deps |= seen.dep_bit();
+                            } else {
                                 let view = cached_view.get_or_insert_with(|| {
                                     crate::descriptor::host::listed_view(recording, words)
                                 });
@@ -4506,12 +4619,19 @@ impl State {
                                     if kind == ResourceType::Uav {
                                         self.note_uav_write(view, saw_tex_write);
                                     } else if kind == ResourceType::Srv && !is_aliased {
-                                        listed.ready = (self.current_epoch(), tested.0, depth);
+                                        listed.ready = (
+                                            self.listed_ready_epoch(listed.texture),
+                                            tested.0,
+                                            depth,
+                                        );
                                     }
-                                    self.entry_end(memo, Some(view));
+                                    match self.entry_end(memo, Some(view)) {
+                                        Some(seen) => ready_deps |= seen.dep_bit(),
+                                        None => can_cache_ready = false,
+                                    }
                                 } else {
                                     can_cache_ready = false;
-                                    self.entry_end(memo, None);
+                                    let _ = self.entry_end(memo, None);
                                 }
                             }
                         }
@@ -4586,12 +4706,17 @@ impl State {
                                 can_cache_ready = false;
                             }
                             let memo = self.entry_begin(host_id, handle, kind);
-                            if !matches!(memo, EntryMemo::Skip) {
+                            if let EntryMemo::Skip(seen) = memo {
+                                ready_deps |= seen.dep_bit();
+                            } else {
                                 readable_in(list, kind, &view, Some(&mut barriers));
                                 if kind == ResourceType::Uav {
                                     self.note_uav_write(&view, saw_tex_write);
                                 }
-                                self.entry_end(memo, Some(&view));
+                                match self.entry_end(memo, Some(&view)) {
+                                    Some(seen) => ready_deps |= seen.dep_bit(),
+                                    None => can_cache_ready = false,
+                                }
                             }
                         }
                         host.make_at(index, &view);
@@ -4632,10 +4757,9 @@ impl State {
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 if can_cache_ready {
-                    let epoch = self.current_epoch();
+                    let stamp = self.ready_stamp(ready_deps);
                     if let Some(known) = self.fresh_tables.get_mut(&key) {
-                        known.epoch = epoch;
-                        known.ready.push((reader, depth));
+                        known.ready.push((reader, depth, stamp));
                     }
                 }
             }
@@ -6733,11 +6857,11 @@ mod tests {
         let e1 = st.current_epoch();
         let tex_e1 = st.tex_epoch;
         let buf_e1 = st.buf_epoch;
-        let key1: EntryKey = (10, 0x1000, [1, 2, 3], ResourceType::Srv, false, 0);
+        let key1: EntryKey = (10, [1, 2, 3], ResourceType::Srv, false, 0);
         let seen_w = Seen::WritableTexture(0x3000, 0x4000);
         st.entry_memo.insert(key1, (tex_e1, false, seen_w));
 
-        // Hit on exact `(host_id, handle, record, kind, stores, tested_depth)` + scoped epoch.
+        // Hit on exact `(host_id, record, kind, stores, tested_depth)` + scoped epoch.
         assert!(
             st.entry_memo
                 .get(&key1)
@@ -6745,11 +6869,11 @@ mod tests {
         );
 
         // Different host_id (remapped/recreated heap) must miss.
-        let key_other_heap: EntryKey = (11, 0x1000, [1, 2, 3], ResourceType::Srv, false, 0);
+        let key_other_heap: EntryKey = (11, [1, 2, 3], ResourceType::Srv, false, 0);
         assert!(!st.entry_memo.contains_key(&key_other_heap));
 
         // Overwritten descriptor record words must miss.
-        let key_overwritten: EntryKey = (10, 0x1000, [1, 2, 4], ResourceType::Srv, false, 0);
+        let key_overwritten: EntryKey = (10, [1, 2, 4], ResourceType::Srv, false, 0);
         assert!(!st.entry_memo.contains_key(&key_overwritten));
 
         // Barrier / sync bumps scoped epochs -> invalidates writable texture & buffer view memo.
@@ -6770,12 +6894,12 @@ mod tests {
 
         // `tables_done` clears memos, `fresh_tables`, and resets recording id.
         st.recording = 42;
+        let stamp = st.ready_stamp(DEP_WRITABLE_TEX);
         st.fresh_tables.insert(
             (10, 0x2000, 4, 0xabcd),
             FreshTable {
                 first: 128,
-                epoch: e2,
-                ready: vec![((0x1234, 2, 0, false, 0), true)],
+                ready: vec![((0x1234, 2, 0, false, 0), true, stamp)],
             },
         );
         st.tables_done();
@@ -6949,14 +7073,14 @@ mod tests {
     #[test]
     fn entry_end_none_preserves_tested_depth_and_dynamic_coalesces() {
         let mut st = State::default();
-        let key: EntryKey = (7, 0x2000, [1, 2, 3], ResourceType::Srv, false, 0xCAFE);
+        let key: EntryKey = (7, [1, 2, 3], ResourceType::Srv, false, 0xCAFE);
         let e1 = st.current_epoch();
         st.entry_memo.insert(key, (e1, true, Seen::Nothing));
 
         // Simulate prior entry setting `TESTED_DEPTH.1 = true`, then `entry_begin`
         // clearing it before `listed_view(...)` returns `None`.
         TESTED_DEPTH.set((0xCAFE, false));
-        st.entry_end(
+        let _ = st.entry_end(
             EntryMemo::Do {
                 key,
                 hit: false,
@@ -7061,16 +7185,17 @@ mod tests {
         }
         let mut st = State::default();
         let words = [0x11, 0x22, 0x33];
-        let key: EntryKey = (9, 0x4000, words, ResourceType::Srv, STORES.get(), 0);
+        let key: EntryKey = (9, words, ResourceType::Srv, STORES.get(), 0);
         let _ = st.current_epoch();
         let buf_e0 = st.buf_epoch;
         st.entry_memo.insert(key, (buf_e0, false, Seen::Buffer(0x9000, 0)));
 
         let mut saw_write = true;
         TESTED_DEPTH.set((0, false));
+        // Same descriptor words in a DIFFERENT table slot (`0x8000` vs `0x4000`) hit cross-slot memo.
         assert!(matches!(
-            st.entry_begin_words(9, 0x4000, words, ResourceType::Srv, true),
-            EntryMemo::Skip
+            st.entry_begin_words(9, 0x8000, words, ResourceType::Srv, true),
+            EntryMemo::Skip(Seen::Buffer(0x9000, 0))
         ));
         if saw_write {
             st.bump_buf();
@@ -7178,7 +7303,7 @@ mod tests {
         st.ambient_tables.reserve(9000);
         st.ambient_tables.push((0, 0));
         st.entry_memo.insert(
-            (1, 0x100, [1, 2, 3], ResourceType::Srv, false, 0),
+            (1, [1, 2, 3], ResourceType::Srv, false, 0),
             (1, false, Seen::Nothing),
         );
         st.view_memo.insert((0x200, 1), vm_b);
@@ -7253,5 +7378,63 @@ mod tests {
         assert_eq!(State::bindless_reclaim_scan_limit(true), 512);
         assert_eq!(State::bindless_evict_budget(false, 512 << 20), (120, 64 << 20));
         assert_eq!(State::bindless_evict_budget(true, 512 << 20), (120, 96 << 20));
+    }
+
+    #[test]
+    fn ready_stamp_and_listed_epochs_invalidate_per_channel() {
+        let mut st = State::default();
+        let s_none = st.ready_stamp(0);
+        let s_static = st.ready_stamp(DEP_STATIC_TEX);
+        let s_writable = st.ready_stamp(DEP_WRITABLE_TEX);
+        let s_buf = st.ready_stamp(DEP_BUF);
+        let s_static_buf = st.ready_stamp(DEP_STATIC_TEX | DEP_BUF);
+        let l_tex0 = st.listed_ready_epoch(true);
+        let l_buf0 = st.listed_ready_epoch(false);
+        let vb0 = st.any_buf_write_epoch;
+        let rt0 = st.tex_epoch;
+
+        // Texture write/RT transition invalidates writable tex & listed_tex, NOT static/buf/VB.
+        st.bump_tex();
+        assert!(st.ready_stamp_valid(s_none));
+        assert!(st.ready_stamp_valid(s_static));
+        assert!(!st.ready_stamp_valid(s_writable));
+        assert!(st.ready_stamp_valid(s_buf));
+        assert!(st.ready_stamp_valid(s_static_buf));
+        assert_ne!(st.listed_ready_epoch(true), l_tex0);
+        assert_eq!(st.listed_ready_epoch(false), l_buf0);
+        assert_eq!(st.any_buf_write_epoch, vb0);
+        assert_ne!(st.tex_epoch, rt0);
+
+        // Single-buffer UAV write invalidates buf & listed_buf, NOT textures or RT targets.
+        let s_writable2 = st.ready_stamp(DEP_WRITABLE_TEX);
+        let l_tex1 = st.listed_ready_epoch(true);
+        let rt1 = st.tex_epoch;
+        st.bump_buf_gen(0x1234);
+        assert!(st.ready_stamp_valid(s_none));
+        assert!(st.ready_stamp_valid(s_static));
+        assert!(st.ready_stamp_valid(s_writable2));
+        assert!(!st.ready_stamp_valid(s_buf));
+        assert!(!st.ready_stamp_valid(s_static_buf));
+        assert_eq!(st.listed_ready_epoch(true), l_tex1);
+        assert_ne!(st.listed_ready_epoch(false), l_buf0);
+        assert_ne!(st.any_buf_write_epoch, vb0);
+        assert_eq!(st.tex_epoch, rt1);
+
+        // Static texture barrier invalidates static tex & listed_tex, NOT writable tex or buf.
+        let s_buf2 = st.ready_stamp(DEP_BUF);
+        let l_buf1 = st.listed_ready_epoch(false);
+        st.bump_static_tex();
+        assert!(st.ready_stamp_valid(s_none));
+        assert!(!st.ready_stamp_valid(s_static));
+        assert!(st.ready_stamp_valid(s_writable2));
+        assert!(st.ready_stamp_valid(s_buf2));
+        assert_ne!(st.listed_ready_epoch(true), l_tex1);
+        assert_eq!(st.listed_ready_epoch(false), l_buf1);
+
+        // Base epoch bump (forget_host / heap switch / eviction) invalidates everything.
+        st.bump_base();
+        assert!(!st.ready_stamp_valid(s_none));
+        assert!(!st.ready_stamp_valid(s_writable2));
+        assert!(!st.ready_stamp_valid(s_buf2));
     }
 }
