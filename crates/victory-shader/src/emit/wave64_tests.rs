@@ -1950,3 +1950,166 @@ fn translate_and_validate_dxbc_fixtures() {
         eprintln!("{name}: OK (dxil {} bytes)", shader.dxil.len());
     }
 }
+
+#[test]
+fn divergent_single_thread_and_disjoint_lds_lower_to_wave32_and_run_on_gpu() {
+    let make_lds_prog = |body: &[u32], lds_blocks: u32| {
+        let mut p = native_of(body, true, 64);
+        if let StageIo::Cs(ref mut cs) = p.io {
+            cs.rsrc2 |= lds_blocks << 15;
+        }
+        p
+    };
+
+    // Case 1 (Rule A): `if (v0 == 0)` reads LDS[0], adds 1, writes LDS[0] back.
+    let single_thread_body = [
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_02AA, // v_mov_b32 v2, 42
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0002, // s_cbranch_execz +2
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8A_0000, // s_barrier
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0005, // s_cbranch_execz +5
+        0xD8D8_0000,
+        0x0300_0001, // ds_read_b32 v3, v1
+        0x4A06_0681, // v_add_nc_u32 v3, 1, v3
+        0xD834_0000,
+        0x0000_0301, // ds_write_b32 v1, v3
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0300_0001, // ds_read_b32 v3, v1
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xE070_1000,
+        0x8002_0304, // buffer_store_dword v3, v4, s[8:11], 0 offen
+    ];
+    let p_a = make_lds_prog(&single_thread_body, 1);
+    let out_a = lower_with_host(&p_a, 8, 32, lower::WaveSizeMode::Auto);
+    assert_ne!(
+        out_a.wave_size,
+        Some(64),
+        "single-thread LDS region must not require Wave64"
+    );
+
+    // Case 2 (Rule B): `if (v0 < 40)` reads LDS[0] and atomically adds 1 to disjoint LDS[4].
+    let disjoint_body = [
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_02C0, // v_mov_b32 v2, 64
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz +4
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2 offset:0
+        0xD834_0004,
+        0x0000_0301, // ds_write_b32 v1, v3 offset:4
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8A_0000, // s_barrier
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0  (v0 < 40)
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0005, // s_cbranch_execz +5
+        0xD8D8_0000,
+        0x0500_0001, // ds_read_b32 v5, v1 offset:0
+        0x7E0C_0281, // v_mov_b32 v6, 1
+        0xD880_0004,
+        0x0700_0601, // ds_add_rtn_u32 v7, v1, v6 offset:4
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0500_0001, // ds_read_b32 v5, v1 offset:0
+        0xD8D8_0004,
+        0x0600_0001, // ds_read_b32 v6, v1 offset:4
+        0x4A0A_0D05, // v_add_nc_u32 v5, v5, v6
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xE070_1000,
+        0x8002_0504, // buffer_store_dword v5, v4, s[8:11], 0 offen
+    ];
+    let p_b = make_lds_prog(&disjoint_body, 1);
+    let out_b = lower_with_host(&p_b, 8, 32, lower::WaveSizeMode::Auto);
+    assert_ne!(
+        out_b.wave_size,
+        Some(64),
+        "disjoint LDS read/atomic region must not require Wave64"
+    );
+
+    // Case 3 (32 KiB TGSM cap): a Wave64 shader that already uses all 32 KiB (64 * 512 B)
+    // of console LDS plus cross-half wave ops must NOT overflow D3D12's 32,768-byte TGSM
+    // limit by appending Wave32 `exchange`/`halves` slots; it must stay Wave64 and validate.
+    let full_tgsm_body = [
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xD766_0001,
+        0x0002_02C1, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xD834_0000,
+        0x0000_0102, // ds_write_b32 v2, v1
+        0xBF8A_0000, // s_barrier
+        0xD8D8_0000,
+        0x0300_0002, // ds_read_b32 v3, v2
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xE070_1000,
+        0x8002_0304, // buffer_store_dword v3, v4, s[8:11], 0 offen
+    ];
+    let p_c = make_lds_prog(&full_tgsm_body, 64);
+    let out_c = lower_with_host(&p_c, 8, 32, lower::WaveSizeMode::Auto);
+    assert_eq!(
+        out_c.wave_size,
+        Some(64),
+        "32 KiB console LDS + cross-half exchange must not overflow TGSM into Wave32"
+    );
+
+    if let Ok(mut val) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        for (label, out) in [
+            ("single_thread", &out_a),
+            ("disjoint", &out_b),
+            ("full_tgsm_guard", &out_c),
+        ] {
+            let mut copy = out.dxil.clone();
+            val.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("{label} DXIL validation failed: {e}"));
+        }
+    }
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let run = |out: lower::Lowered| -> Vec<u32> {
+        let sh = HostShader {
+            stage: HwStage::Cs,
+            dxil: out.dxil,
+            user_data: out.user_data,
+            samplers: out.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: out.root_cbvs,
+            root_srvs: out.root_srvs,
+            root_uavs: out.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        let (root, pso) = host.compute_pipeline(&sh).expect("compute_pipeline");
+        let ud = vec![0u32; sh.user_data_dwords().max(4) as usize];
+        host.dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(64)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch")
+        .into_iter()
+        .next()
+        .unwrap()
+    };
+    assert_eq!(run(out_a), vec![43u32; 64], "Rule A single-thread LDS result");
+    assert_eq!(run(out_b), vec![104u32; 64], "Rule B disjoint LDS read+atomic result");
+}
