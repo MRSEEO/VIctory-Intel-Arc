@@ -1103,9 +1103,215 @@ struct SplitLdsPlan {
     before_inst: HashSet<(usize, usize)>,
 }
 
+fn const_u32_operand(op: &Operand) -> Option<u32> {
+    match *op {
+        Operand::Const(c @ 128..=192) => Some(u32::from(c - 128)),
+        Operand::Const(c @ 193..=208) => Some((-(i32::from(c) - 192)) as u32),
+        Operand::Literal(n) => Some(n),
+        _ => None,
+    }
+}
+
+fn lds_operand_bounds(
+    op: &Operand,
+    inst: &Inst,
+    defs: &HashMap<Value, &Inst>,
+    depth: u8,
+) -> (u32, u32) {
+    if let Some(c) = const_u32_operand(op) {
+        return (c, c);
+    }
+    let reg = match *op {
+        Operand::Vector { reg, .. } => Reg::V(reg),
+        Operand::Scalar { code, .. } => Reg::S(code),
+        _ => return (0, u32::MAX),
+    };
+    let Some(val) = inst.read(reg) else {
+        return (0, u32::MAX);
+    };
+    lds_value_bounds(val, defs, depth)
+}
+
+/// Conservative inclusive `[lo, hi]` byte-offset bounds for an LDS address value.
+fn lds_value_bounds(val: Value, defs: &HashMap<Value, &Inst>, depth: u8) -> (u32, u32) {
+    if depth == 0 {
+        return (0, u32::MAX);
+    }
+    let Some(&inst) = defs.get(&val) else {
+        return (0, u32::MAX);
+    };
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Sop { src, .. } if name == "s_mov_b32" && src.len() == 1 => {
+            lds_operand_bounds(&src[0], inst, defs, depth - 1)
+        }
+        Fields::Valu(v)
+            if !v.clamp
+                && v.omod == 0
+                && v.neg == 0
+                && v.abs == 0
+                && v.sdwa.is_none()
+                && v.dpp.is_none() =>
+        {
+            if name == "v_mov_b32" && v.src.len() == 1 {
+                lds_operand_bounds(&v.src[0], inst, defs, depth - 1)
+            } else if name == "v_and_b32" && v.src.len() >= 2 {
+                let a = lds_operand_bounds(&v.src[0], inst, defs, depth - 1);
+                let b = lds_operand_bounds(&v.src[1], inst, defs, depth - 1);
+                let hi = a.1.min(b.1);
+                if a.0 == a.1 && b.0 == b.1 {
+                    let c = a.0 & b.0;
+                    (c, c)
+                } else {
+                    (0, hi)
+                }
+            } else if (name == "v_add_nc_u32" || name == "v_add_u32") && v.src.len() >= 2 {
+                let a = lds_operand_bounds(&v.src[0], inst, defs, depth - 1);
+                let b = lds_operand_bounds(&v.src[1], inst, defs, depth - 1);
+                match a.1.checked_add(b.1) {
+                    Some(hi) => (a.0.saturating_add(b.0), hi),
+                    None => (0, u32::MAX),
+                }
+            } else if name == "v_lshlrev_b32" && v.src.len() >= 2 {
+                let sh = lds_operand_bounds(&v.src[0], inst, defs, depth - 1);
+                let x = lds_operand_bounds(&v.src[1], inst, defs, depth - 1);
+                if sh.0 == sh.1 && sh.0 < 32 {
+                    let hi = u64::from(x.1) << sh.0;
+                    if hi <= u64::from(u32::MAX) {
+                        return (x.0 << sh.0, hi as u32);
+                    }
+                }
+                (0, u32::MAX)
+            } else {
+                (0, u32::MAX)
+            }
+        }
+        _ => (0, u32::MAX),
+    }
+}
+
+/// Conservative half-open `[lo, hi)` byte intervals accessed by an LDS `ds_*` instruction.
+fn lds_inst_byte_ranges(inst: &Inst, defs: &HashMap<Value, &Inst>) -> Vec<(u32, u32)> {
+    let Fields::Ds {
+        addr: Some(addr_op),
+        offset0,
+        offset1,
+        ..
+    } = &inst.fields
+    else {
+        return vec![(0, u32::MAX)];
+    };
+    let name = inst.name();
+    let base = lds_operand_bounds(addr_op, inst, defs, 8);
+    let dwords = match name.rsplit('_').next() {
+        Some("b64") => 2u32,
+        Some("b96") => 3,
+        Some("b128") => 4,
+        _ => 1,
+    };
+    let byte_len = 4 * dwords;
+    let offsets: Vec<u32> = if name.starts_with("ds_read2") || name.starts_with("ds_write2") {
+        let scale = byte_len * if name.contains("st64") { 64 } else { 1 };
+        vec![u32::from(*offset0) * scale, u32::from(*offset1) * scale]
+    } else {
+        vec![u32::from(*offset0) | (u32::from(*offset1) << 8)]
+    };
+    offsets
+        .into_iter()
+        .map(|off| {
+            if let Some(hi) = base.1.checked_add(off).and_then(|v| v.checked_add(byte_len)) {
+                (base.0 + off, hi)
+            } else {
+                (0, u32::MAX)
+            }
+        })
+        .collect()
+}
+
+/// If block `b` is reached only by a single thread-group coordinate (every dimension with
+/// `threads[d] > 1` pinned to a compile-time constant via `v_cmp*_eq_*32` on entry `v0..v2`),
+/// returns that unique pinned coordinate `[c0, c1, c2]`.
+fn block_pinned_thread(
+    b: usize,
+    st: &Structured,
+    defs: &HashMap<Value, &Inst>,
+    entry_tids: [Option<Value>; 3],
+    threads: [u32; 3],
+) -> Option<[u32; 3]> {
+    let reach = *st.reach.get(b)?;
+    let (factors, _) = st
+        .bools
+        .factor_and(reach, |atom, _| matches!(atom, Atom::Lane(_)));
+    let mut pinned = [None::<u32>; 3];
+    for (atom, positive) in factors {
+        if !positive {
+            continue;
+        }
+        let Atom::Lane(cmp_val) = atom else { continue };
+        let Some(&inst) = defs.get(&cmp_val) else {
+            continue;
+        };
+        if !matches!(
+            inst.name(),
+            "v_cmp_eq_u32" | "v_cmpx_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_i32"
+        ) {
+            continue;
+        }
+        let (src0, src1) = match &inst.fields {
+            Fields::Valu(v)
+                if v.src.len() == 2
+                    && !v.clamp
+                    && v.omod == 0
+                    && v.neg == 0
+                    && v.abs == 0
+                    && v.sdwa.is_none()
+                    && v.dpp.is_none() =>
+            {
+                (&v.src[0], &v.src[1])
+            }
+            _ => continue,
+        };
+        let check_pair = |c_op: &Operand, v_op: &Operand| -> Option<(usize, u32)> {
+            let c = const_u32_operand(c_op)?;
+            let Operand::Vector { reg, .. } = *v_op else {
+                return None;
+            };
+            let v = inst.read(Reg::V(reg))?;
+            for (dim, entry) in entry_tids.iter().enumerate() {
+                if *entry == Some(v) {
+                    return Some((dim, c));
+                }
+            }
+            None
+        };
+        if let Some((dim, c)) = check_pair(src0, src1).or_else(|| check_pair(src1, src0)) {
+            pinned[dim] = Some(c);
+        }
+    }
+    let mut coords = [0u32; 3];
+    for d in 0..3 {
+        if threads[d] > 1 {
+            coords[d] = pinned[d]?;
+        }
+    }
+    Some(coords)
+}
+
 /// Validates that no divergent (`!all[b]`) connected region contains conflicting LDS
 /// accesses (e.g. both reads and writes without an all-lane reconvergence point).
-fn lds_regions_valid(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> bool {
+///
+/// A divergent region with both reads and writes/atomics is still provably safe under
+/// Wave64->Wave32 splitting when either:
+/// 1. Every LDS-accessing block in the region is guarded by the same single-thread
+///    threadgroup coordinate (at most one thread in the group executes it), or
+/// 2. All `LDS_READ` byte intervals in the region are provably disjoint from all
+///    `LDS_WRITE | LDS_ATOMIC` byte intervals in the region.
+fn lds_regions_valid(
+    p: &crate::ir::Program,
+    st: &Structured,
+    all: &[bool],
+    threads: [u32; 3],
+) -> bool {
     let n = st.exits.len().min(p.blocks.len());
     let mut region: Vec<usize> = (0..n).collect();
     fn find(region: &mut [usize], mut b: usize) -> usize {
@@ -1135,19 +1341,100 @@ fn lds_regions_valid(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> b
         }
     }
     let mut mask = vec![0u8; n];
+    let mut region_blocks: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
         }
         let r = find(&mut region, b);
+        let mut bm = 0u8;
         for i in &block.insts {
-            mask[r] |= lds_access_mask(i);
+            bm |= lds_access_mask(i);
+        }
+        if bm != 0 {
+            mask[r] |= bm;
+            region_blocks[r].push(b);
         }
     }
     // Divergent regions with `ds_add*` + `ds_write*` (append/compaction to disjoint slots)
     // are valid without an intra-region barrier; only mixing `ds_read*` with writes/atomics
     // in the same divergent region can observe unsynchronized cross-half LDS state.
-    !(0..n).any(|r| (mask[r] & LDS_READ) != 0 && (mask[r] & (LDS_WRITE | LDS_ATOMIC)) != 0)
+    let conflicting: Vec<usize> = (0..n)
+        .filter(|&r| (mask[r] & LDS_READ) != 0 && (mask[r] & (LDS_WRITE | LDS_ATOMIC)) != 0)
+        .collect();
+    if conflicting.is_empty() {
+        return true;
+    }
+
+    let mut defs: HashMap<Value, &Inst> = HashMap::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, inst);
+            }
+        }
+    }
+    let mut entry_tids = [None; 3];
+    for &(reg, val) in &p.inputs {
+        match reg {
+            Reg::V(0) => entry_tids[0] = Some(val),
+            Reg::V(1) => entry_tids[1] = Some(val),
+            Reg::V(2) => entry_tids[2] = Some(val),
+            _ => {}
+        }
+    }
+
+    for r in conflicting {
+        let blocks = &region_blocks[r];
+        // Rule A: every LDS block in the region runs on the exact same single thread.
+        let mut common_thread: Option<[u32; 3]> = None;
+        let mut all_same_single_thread = !blocks.is_empty();
+        for &b in blocks {
+            match block_pinned_thread(b, st, &defs, entry_tids, threads) {
+                Some(coords) => match common_thread {
+                    None => common_thread = Some(coords),
+                    Some(prev) if prev == coords => {}
+                    Some(_) => {
+                        all_same_single_thread = false;
+                        break;
+                    }
+                },
+                None => {
+                    all_same_single_thread = false;
+                    break;
+                }
+            }
+        }
+        if all_same_single_thread {
+            continue;
+        }
+
+        // Rule B: read byte intervals and write/atomic byte intervals are provably disjoint.
+        let mut read_ranges: Vec<(u32, u32)> = Vec::new();
+        let mut write_ranges: Vec<(u32, u32)> = Vec::new();
+        for &b in blocks {
+            for inst in &p.blocks[b].insts {
+                let m = lds_access_mask(inst);
+                if m == 0 {
+                    continue;
+                }
+                let ranges = lds_inst_byte_ranges(inst, &defs);
+                if m & LDS_READ != 0 {
+                    read_ranges.extend(ranges.iter().copied());
+                }
+                if m & (LDS_WRITE | LDS_ATOMIC) != 0 {
+                    write_ranges.extend(ranges);
+                }
+            }
+        }
+        let overlaps = read_ranges
+            .iter()
+            .any(|&(r_lo, r_hi)| write_ranges.iter().any(|&(w_lo, w_hi)| r_lo < w_hi && w_lo < r_hi));
+        if overlaps {
+            return false;
+        }
+    }
+    true
 }
 
 /// Computes minimal deadlock-free group-barrier placement for a Wave64 shader with LDS
@@ -2508,7 +2795,7 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && lds_regions_valid(p, x.st, &all) {
+                        if !lds_ok && lds_regions_valid(p, x.st, &all, cs.threads) {
                             lds_ok = true;
                         }
                         if !lds_ok {
@@ -2520,7 +2807,15 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        if lds_ok {
+                        let waves = group.div_ceil(64).max(1);
+                        let min_exchange = if crosses { 2 * waves } else { 0 };
+                        let needs_halves = console_lanes
+                            || (one_wave_lds
+                                && !(s.lds_dwords > 0 && group > 32 && super::group_sync() != 0));
+                        let lds_fits =
+                            s.lds_dwords.saturating_add(min_exchange + u32::from(needs_halves))
+                                <= 8192;
+                        if lds_ok && lds_fits {
                             wave = 32;
                             if s.lds_dwords > 0 && group > 32 {
                                 split_lds_all = Some(all.clone());
@@ -2530,7 +2825,6 @@ impl<'a> Lower<'a> {
                                 // numbers go through host-private exchange banks past the program's LDS.
                                 // Stay within D3D12's 32 KiB (8192 dword) TGSM limit, reserving 1 dword
                                 // for the `halves` wave counter allocated below.
-                                let waves = group.div_ceil(64).max(1);
                                 let small = group <= 32;
                                 let rem = 8192u32.saturating_sub(s.lds_dwords + 1);
                                 let (bank_slots, num_banks) = if small {
@@ -2594,7 +2888,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if !lds_regions_valid(p, x.st, &all) => {
+                            Some(all) if !lds_regions_valid(p, x.st, &all, cs.threads) => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
