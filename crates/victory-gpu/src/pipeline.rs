@@ -939,7 +939,18 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+    precompiled::save_live_known_shaders();
     precompiled::dump_trace(true);
+}
+
+/// Atomically creates or merges `(stage, blake3_hash, container_bytes)` records into
+/// `<dir>/known-shaders.bin` for `0x1c8`/`0x218` precompiled pipeline lookup.
+#[cfg(windows)]
+pub fn sync_known_shaders<B: AsRef<[u8]>>(
+    dir: &std::path::Path,
+    entries: &[(&str, [u8; 32], B)],
+) -> std::io::Result<usize> {
+    precompiled::sync_known_shaders_in(dir, entries)
 }
 
 /// [`save_pipeline_cache`], then the library opened again from the saved
